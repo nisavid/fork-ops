@@ -27,6 +27,10 @@ from typing_extensions import override
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 VALIDATION_ENTRYPOINT = REPOSITORY_ROOT / "scripts" / "produce_validation_evidence.py"
+# uv reports a registry-only lock as stale when workspace sources are enabled.
+UV_STALE_LOCK_ERROR = (
+    "error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided."
+)
 MCP_TOOL_NAMES = [
     "fork_ops_capability_report",
     "fork_ops_config_read",
@@ -1445,6 +1449,185 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             self.assertFalse(sentinel.exists(), "candidate audit adapter executed on the host")
             self.assertEqual(audit["evidence"]["provenance"]["source_observation"]["page_count"], 4)
             self.assertEqual(len(audit["provider_requests"]), 4)
+
+    def _audit_matrix_inputs(
+        self,
+        namespace: dict[str, Any],
+    ) -> tuple[dict[str, dict[str, list[str]]], dict[str, dict[str, str]], dict[str, Any]]:
+        minors = namespace["SUPPORTED_PYTHON_MINORS"]
+        scopes = {minor: {"jinja2": list(namespace["DEPENDENCY_SCOPES"])} for minor in minors}
+        versions = {minor: {"jinja2": "3.1.2"} for minor in minors}
+        matrix = namespace["_dependency_matrix"](scopes, versions)
+        candidate_identity = {
+            "package_scope_inventory_sha256": hashlib.sha256(
+                namespace["_canonical_json_bytes"](
+                    {"package_tuples": matrix["package_tuples"]}
+                )
+            ).hexdigest(),
+        }
+        return scopes, versions, candidate_identity
+
+    def _uv_audit_report(self, vulnerabilities: list[dict[str, Any]]) -> dict[str, Any]:
+        """Return the JSON report shape that uv 0.12.3 writes for ``--output-format json``."""
+        return {
+            "schema": {"version": "preview"},
+            "summary": {
+                "audited_packages": 1,
+                "vulnerabilities": len(vulnerabilities),
+                "adverse_statuses": 0,
+            },
+            "vulnerabilities": vulnerabilities,
+            "adverse_statuses": [],
+        }
+
+    def _uv_audit_advisory(self) -> dict[str, Any]:
+        return {
+            "dependency": {"name": "jinja2", "version": "3.1.2"},
+            "id": "GHSA-cpwx-vrp4-4pq7",
+            "display_id": "GHSA-cpwx-vrp4-4pq7",
+            "aliases": ["CVE-2025-27516"],
+            "summary": "Sandbox breakout through the attr filter",
+            "description": "Description text.",
+            "link": "https://osv.dev/vulnerability/GHSA-cpwx-vrp4-4pq7",
+            "fix_versions": ["3.1.6"],
+            "published": "2025-03-05T20:40:14Z",
+            "modified": "2025-03-06T00:00:00Z",
+        }
+
+    def test_fresh_source_audit_keeps_the_registry_only_source_policy(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        audit_check = namespace["_dependency_audit_matrix_check"]
+        scopes, versions, candidate_identity = self._audit_matrix_inputs(namespace)
+        observed: list[tuple[list[str], dict[str, str]]] = []
+        report = json.dumps(self._uv_audit_report([]))
+
+        def run_command(
+            check_id: str,
+            _behavior_classes: list[str],
+            required_ids: list[str],
+            command: list[str],
+            **kwargs: Any,
+        ) -> dict[str, object]:
+            environment = dict(kwargs["env"])
+            observed.append((command, environment))
+            if environment.get("UV_NO_SOURCES") != "1" or "--no-sources" not in command:
+                return {
+                    "id": check_id,
+                    "status": "failed",
+                    "exit_code": 2,
+                    "command": command,
+                    "required_ids": required_ids,
+                    "stdout_tail": "",
+                    "stderr_tail": UV_STALE_LOCK_ERROR,
+                    "timed_out": False,
+                }
+            return {
+                "id": check_id,
+                "status": "passed",
+                "exit_code": 0,
+                "command": command,
+                "required_ids": required_ids,
+                "_stdout_complete": report,
+                "stdout_tail": report,
+                "stdout_sha256": hashlib.sha256(report.encode("utf-8")).hexdigest(),
+                "stderr_tail": "",
+                "timed_out": False,
+            }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            # A closed workspace, so an audit that enables workspace sources reaches uv
+            # and meets the stale lock instead of failing workspace validation first.
+            repo = Path(temp_dir)
+            (repo / "plugins" / "fork-ops").mkdir(parents=True)
+            for relative in ("pyproject.toml", "plugins/fork-ops/pyproject.toml"):
+                (repo / relative).write_bytes((REPOSITORY_ROOT / relative).read_bytes())
+            with mock.patch.dict(
+                audit_check.__globals__,
+                {
+                    "_run_command": run_command,
+                    "_trusted_uv_executable": lambda: Path("/trusted/uv"),
+                },
+            ):
+                check = audit_check(
+                    repo,
+                    sys.executable,
+                    scopes,
+                    versions,
+                    candidate_identity,
+                    {"integration": "github-actions"},
+                )
+
+        self.assertEqual(check["status"], "passed", check["stderr_tail"])
+        self.assertEqual(len(observed), len(namespace["SUPPORTED_PYTHON_MINORS"]))
+        for command, environment in observed:
+            self.assertEqual(command[1:3], ["audit", "--locked"])
+            self.assertIn("--no-sources", command)
+            self.assertEqual(environment.get("UV_NO_SOURCES"), "1")
+
+    def test_fresh_source_audit_accepts_the_uv_json_report_shape(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        collections = namespace["_uv_audit_report_collections"]
+        normalize = namespace["_normalize_audit_advisory"]
+        scopes, versions, _candidate_identity = self._audit_matrix_inputs(namespace)
+        advisory = self._uv_audit_advisory()
+
+        self.assertEqual(collections(self._uv_audit_report([])), ([], []))
+        self.assertEqual(
+            collections({"vulnerabilities": [], "adverse_statuses": []}),
+            ([], []),
+        )
+        vulnerabilities, adverse = collections(self._uv_audit_report([advisory]))
+        self.assertEqual((vulnerabilities, adverse), ([advisory], []))
+        normalized = normalize(advisory, "3.11", scopes["3.11"], versions["3.11"])
+        self.assertEqual(normalized["advisory_id"], "GHSA-cpwx-vrp4-4pq7")
+        self.assertEqual(normalized["aliases"], ["CVE-2025-27516"])
+        self.assertEqual(normalized["package"], "jinja2")
+        self.assertEqual(normalized["fixed_versions"], ["3.1.6"])
+
+    def test_fresh_source_audit_rejects_unexpected_uv_json_report_shapes(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        collections = namespace["_uv_audit_report_collections"]
+        normalize = namespace["_normalize_audit_advisory"]
+        scopes, versions, _candidate_identity = self._audit_matrix_inputs(namespace)
+        report = self._uv_audit_report([])
+        malformed_reports: dict[str, object] = {
+            "not-an-object": [],
+            "missing-adverse-statuses": {"vulnerabilities": []},
+            "missing-advisories": {
+                key: value for key, value in report.items() if key != "vulnerabilities"
+            },
+            "advisories-not-a-list": {**report, "vulnerabilities": None},
+            "adverse-statuses-not-a-list": {**report, "adverse_statuses": None},
+            "unknown-root-key": {**report, "ignored": []},
+            "unknown-schema": {**report, "schema": {"version": "2"}},
+            "summary-count-mismatch": {
+                **report,
+                "summary": {**report["summary"], "vulnerabilities": 1},
+            },
+            "summary-unknown-key": {
+                **report,
+                "summary": {**report["summary"], "ignored": 0},
+            },
+            "summary-boolean-count": {
+                **report,
+                "summary": {**report["summary"], "adverse_statuses": False},
+            },
+        }
+        for case, raw in malformed_reports.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                collections(raw)
+
+        advisory = self._uv_audit_advisory()
+        malformed_advisories = {
+            "missing-required-key": {
+                key: value for key, value in advisory.items() if key != "fix_versions"
+            },
+            "unknown-key": {**advisory, "severity": "high"},
+            "non-text-descriptive-field": {**advisory, "summary": ["text"]},
+        }
+        for case, value in malformed_advisories.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                normalize(value, "3.11", scopes["3.11"], versions["3.11"])
 
     def test_fresh_source_rejects_candidate_network_sources_before_uv_execution(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -3546,6 +3729,8 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
         operation_sentinel_literal = repr(
             str(operation_sentinel) if operation_sentinel is not None else ""
         )
+        stale_lock_error_literal = repr(UV_STALE_LOCK_ERROR)
+        audit_report_literal = repr(json.dumps(self._uv_audit_report([])))
         fake_uv.write_text(
             textwrap.dedent(
                 f"""\
@@ -4019,8 +4204,6 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     raise SystemExit(0)
                 if len(sys.argv) > 1 and sys.argv[1] == "audit":
                     if "--output-format" in sys.argv:
-                        import json
-
                         required = {{
                             "--locked",
                             "--no-config",
@@ -4038,10 +4221,14 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                         if sys.argv[sys.argv.index("--output-format") + 1] != "json":
                             print("unexpected fake uv audit format", file=sys.stderr)
                             raise SystemExit(97)
+                        if os.environ.get("UV_NO_SOURCES") != "1":
+                            print({stale_lock_error_literal}, file=sys.stderr)
+                            raise SystemExit(2)
                         expected = [
                             "audit",
                             "--locked",
                             "--no-config",
+                            "--no-sources",
                             "--no-build",
                             "--default-index",
                             "https://pypi.org/simple",
@@ -4058,13 +4245,13 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                             "--python-version",
                             sys.argv[-1],
                         ]
-                        if len(sys.argv) != 19 or sys.argv[1:] != expected:
+                        if len(sys.argv) != 20 or sys.argv[1:] != expected:
                             print(
                                 f"unexpected fake uv audit argv: {{sys.argv[1:]!r}}",
                                 file=sys.stderr,
                             )
                             raise SystemExit(97)
-                        print(json.dumps({{"vulnerabilities": [], "adverse_statuses": []}}))
+                        print({audit_report_literal})
                     else:
                         expected = [
                             "audit",

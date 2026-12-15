@@ -56,6 +56,17 @@ SOURCE_PYTHON_CONTAINER_IMAGES = {
     "297cf11d0b98b38ac26a56136f0279df845314bcd0347c1f6383fee6e75125ee",
 }
 DEPENDENCY_SCOPES = ("runtime", "optional", "build", "test", "development")
+UV_AUDIT_REPORT_KEYS = frozenset({"vulnerabilities", "adverse_statuses"})
+# Optional but exact when present: the library and contract-parity tests feed the
+# bare two-collection shape, and absence weakens nothing because both collections
+# stay required and stdout_sha256 binds the raw report.
+UV_AUDIT_REPORT_METADATA_KEYS = frozenset({"schema", "summary"})
+UV_AUDIT_REPORT_SCHEMA = {"version": "preview"}
+UV_AUDIT_SUMMARY_KEYS = frozenset({"audited_packages", "vulnerabilities", "adverse_statuses"})
+UV_AUDIT_ADVISORY_KEYS = frozenset({"id", "aliases", "dependency", "fix_versions"})
+UV_AUDIT_ADVISORY_DESCRIPTIVE_KEYS = frozenset(
+    {"display_id", "summary", "description", "link", "published", "modified"}
+)
 CLI_LEAVES = (
     "capability report",
     "config init",
@@ -2243,12 +2254,17 @@ def _normalize_audit_advisory(
     scopes: dict[str, list[str]],
     versions: dict[str, str],
 ) -> dict[str, object]:
-    if not isinstance(value, dict) or set(value) != {
-        "id",
-        "aliases",
-        "dependency",
-        "fix_versions",
-    }:
+    if (
+        not isinstance(value, dict)
+        or not UV_AUDIT_ADVISORY_KEYS.issubset(value)
+        or not set(value).issubset(
+            UV_AUDIT_ADVISORY_KEYS | UV_AUDIT_ADVISORY_DESCRIPTIVE_KEYS
+        )
+        or not all(
+            value[key] is None or isinstance(value[key], str)
+            for key in UV_AUDIT_ADVISORY_DESCRIPTIVE_KEYS.intersection(value)
+        )
+    ):
         raise ValueError("Provider advisory has an unsupported shape")
     dependency = value.get("dependency")
     if not isinstance(dependency, dict) or set(dependency) != {"name", "version"}:
@@ -2282,6 +2298,36 @@ def _normalize_audit_advisory(
         "dependency_scopes": scopes[package],
         "python_versions": [minor],
     }
+
+
+def _uv_audit_report_collections(raw: object) -> tuple[list[object], list[object]]:
+    """Return the result collections of one closed-shape ``uv audit`` JSON report."""
+    if (
+        not isinstance(raw, dict)
+        or not UV_AUDIT_REPORT_KEYS.issubset(raw)
+        or not set(raw).issubset(UV_AUDIT_REPORT_KEYS | UV_AUDIT_REPORT_METADATA_KEYS)
+    ):
+        raise ValueError("Provider response has an unsupported root shape")
+    vulnerabilities = raw["vulnerabilities"]
+    adverse = raw["adverse_statuses"]
+    if not isinstance(vulnerabilities, list) or not isinstance(adverse, list):
+        raise ValueError("Provider response collections are malformed")
+    if "schema" in raw and raw["schema"] != UV_AUDIT_REPORT_SCHEMA:
+        raise ValueError("Provider response schema is unsupported")
+    if "summary" in raw:
+        summary = raw["summary"]
+        if (
+            not isinstance(summary, dict)
+            or set(summary) != UV_AUDIT_SUMMARY_KEYS
+            or not all(
+                isinstance(count, int) and not isinstance(count, bool) and count >= 0
+                for count in summary.values()
+            )
+            or summary["vulnerabilities"] != len(vulnerabilities)
+            or summary["adverse_statuses"] != len(adverse)
+        ):
+            raise ValueError("Provider response summary does not match its collections")
+    return vulnerabilities, adverse
 
 
 def _merge_audit_advisories(
@@ -2442,9 +2488,9 @@ def _dependency_audit_matrix_check(
     normalized_advisories: list[dict[str, object]] = []
     provider_requests: list[dict[str, object]] = []
     with tempfile.TemporaryDirectory(prefix="fork-ops-dependency-audit-") as temp_dir:
-        with _workspace_locked_subprocess_environment(
-            repo, Path(temp_dir)
-        ) as environment:
+        # The audit reads the registry-only lock from fresh resolution. Keeping
+        # workspace sources enabled here would make uv reject that lock as stale.
+        with _minimal_subprocess_environment(Path(temp_dir)) as environment:
             for minor in SUPPORTED_PYTHON_MINORS:
                 check = _run_command(
                     f"dependency_audit:{minor}",
@@ -2455,6 +2501,7 @@ def _dependency_audit_matrix_check(
                         "audit",
                         "--locked",
                         "--no-config",
+                        "--no-sources",
                         "--no-build",
                         "--default-index",
                         "https://pypi.org/simple",
@@ -2479,16 +2526,9 @@ def _dependency_audit_matrix_check(
                 if check["status"] != "passed":
                     continue
                 try:
-                    raw = json.loads(check["_stdout_complete"])
-                    if not isinstance(raw, dict) or set(raw) != {
-                        "vulnerabilities",
-                        "adverse_statuses",
-                    }:
-                        raise ValueError("Provider response has an unsupported root shape")
-                    vulnerabilities = raw["vulnerabilities"]
-                    adverse = raw["adverse_statuses"]
-                    if not isinstance(vulnerabilities, list) or not isinstance(adverse, list):
-                        raise ValueError("Provider response collections are malformed")
+                    vulnerabilities, adverse = _uv_audit_report_collections(
+                        json.loads(check["_stdout_complete"])
+                    )
                     if adverse:
                         raise ValueError("Provider reported adverse package statuses")
                     normalized_advisories.extend(

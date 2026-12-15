@@ -70,6 +70,18 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 class _Yaml12SafeLoader(yaml.SafeLoader):
     """Safe YAML loader whose booleans match GitHub and Dependabot syntax."""
 
+    # The class owns a copy of the inherited resolver table without the YAML
+    # 1.1 boolean resolver, so ``yaml.SafeLoader`` is left unchanged and
+    # ``add_implicit_resolver`` below extends this copy only.
+    yaml_implicit_resolvers = {
+        key: [
+            (tag, expression)
+            for tag, expression in resolvers
+            if tag != "tag:yaml.org,2002:bool"
+        ]
+        for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
 
 def _construct_unique_mapping(
     loader: _Yaml12SafeLoader,
@@ -104,10 +116,6 @@ def _construct_unique_mapping(
     return mapping
 
 
-_Yaml12SafeLoader.yaml_implicit_resolvers = {
-    key: [(tag, expression) for tag, expression in resolvers if tag != "tag:yaml.org,2002:bool"]
-    for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
-}
 _Yaml12SafeLoader.add_implicit_resolver(
     "tag:yaml.org,2002:bool",
     re.compile(r"^(?:true|false)$", re.IGNORECASE),
@@ -1338,8 +1346,8 @@ def _dockerfile_run_mount_sources_are_safe(
             saw_mount = True
             sources: list[str] = []
             seen_fields: set[str] = set()
-            for field in value.split(","):
-                field_name, field_separator, field_value = field.partition("=")
+            for mount_field in value.split(","):
+                field_name, field_separator, field_value = mount_field.partition("=")
                 normalized_field_name = field_name.casefold()
                 if (
                     not field_separator
