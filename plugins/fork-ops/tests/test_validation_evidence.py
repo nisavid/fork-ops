@@ -27,6 +27,10 @@ from typing_extensions import override
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 VALIDATION_ENTRYPOINT = REPOSITORY_ROOT / "scripts" / "produce_validation_evidence.py"
+# uv reports a registry-only lock as stale when workspace sources are enabled.
+UV_STALE_LOCK_ERROR = (
+    "error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided."
+)
 MCP_TOOL_NAMES = [
     "fork_ops_capability_report",
     "fork_ops_config_read",
@@ -1506,7 +1510,6 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
         ) -> dict[str, object]:
             environment = dict(kwargs["env"])
             observed.append((command, environment))
-            # A registry-only lock is stale to uv once workspace sources are enabled.
             if environment.get("UV_NO_SOURCES") != "1" or "--no-sources" not in command:
                 return {
                     "id": check_id,
@@ -1515,8 +1518,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     "command": command,
                     "required_ids": required_ids,
                     "stdout_tail": "",
-                    "stderr_tail": "error: The lockfile at `uv.lock` needs to be updated, "
-                    "but `--locked` was provided.",
+                    "stderr_tail": UV_STALE_LOCK_ERROR,
                     "timed_out": False,
                 }
             return {
@@ -1533,6 +1535,12 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             }
 
         with tempfile.TemporaryDirectory() as temp_dir:
+            # A closed workspace, so an audit that enables workspace sources reaches uv
+            # and meets the stale lock instead of failing workspace validation first.
+            repo = Path(temp_dir)
+            (repo / "plugins" / "fork-ops").mkdir(parents=True)
+            for relative in ("pyproject.toml", "plugins/fork-ops/pyproject.toml"):
+                (repo / relative).write_bytes((REPOSITORY_ROOT / relative).read_bytes())
             with mock.patch.dict(
                 audit_check.__globals__,
                 {
@@ -1541,7 +1549,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 },
             ):
                 check = audit_check(
-                    Path(temp_dir),
+                    repo,
                     sys.executable,
                     scopes,
                     versions,
@@ -1585,6 +1593,10 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
         malformed_reports: dict[str, object] = {
             "not-an-object": [],
             "missing-collection": {"vulnerabilities": []},
+            "missing-advisories": {
+                key: value for key, value in report.items() if key != "vulnerabilities"
+            },
+            "advisories-not-a-list": {**report, "vulnerabilities": None},
             "unknown-root-key": {**report, "ignored": []},
             "unknown-schema": {**report, "schema": {"version": "2"}},
             "summary-count-mismatch": {
@@ -3716,6 +3728,8 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
         operation_sentinel_literal = repr(
             str(operation_sentinel) if operation_sentinel is not None else ""
         )
+        stale_lock_error_literal = repr(UV_STALE_LOCK_ERROR)
+        audit_report_literal = repr(json.dumps(self._uv_audit_report([])))
         fake_uv.write_text(
             textwrap.dedent(
                 f"""\
@@ -4189,8 +4203,6 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     raise SystemExit(0)
                 if len(sys.argv) > 1 and sys.argv[1] == "audit":
                     if "--output-format" in sys.argv:
-                        import json
-
                         required = {{
                             "--locked",
                             "--no-config",
@@ -4209,11 +4221,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                             print("unexpected fake uv audit format", file=sys.stderr)
                             raise SystemExit(97)
                         if os.environ.get("UV_NO_SOURCES") != "1":
-                            print(
-                                "error: The lockfile at `uv.lock` needs to be updated, "
-                                "but `--locked` was provided.",
-                                file=sys.stderr,
-                            )
+                            print({stale_lock_error_literal}, file=sys.stderr)
                             raise SystemExit(2)
                         expected = [
                             "audit",
@@ -4242,20 +4250,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                                 file=sys.stderr,
                             )
                             raise SystemExit(97)
-                        print(
-                            json.dumps(
-                                {{
-                                    "schema": {{"version": "preview"}},
-                                    "summary": {{
-                                        "audited_packages": 1,
-                                        "vulnerabilities": 0,
-                                        "adverse_statuses": 0,
-                                    }},
-                                    "vulnerabilities": [],
-                                    "adverse_statuses": [],
-                                }}
-                            )
-                        )
+                        print({audit_report_literal})
                     else:
                         expected = [
                             "audit",

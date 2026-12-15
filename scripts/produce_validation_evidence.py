@@ -57,6 +57,9 @@ SOURCE_PYTHON_CONTAINER_IMAGES = {
 }
 DEPENDENCY_SCOPES = ("runtime", "optional", "build", "test", "development")
 UV_AUDIT_REPORT_KEYS = frozenset({"vulnerabilities", "adverse_statuses"})
+# Optional but exact when present: the library and contract-parity tests feed the
+# bare two-collection shape, and absence weakens nothing because both collections
+# stay required and stdout_sha256 binds the raw report.
 UV_AUDIT_REPORT_METADATA_KEYS = frozenset({"schema", "summary"})
 UV_AUDIT_REPORT_SCHEMA = {"version": "preview"}
 UV_AUDIT_SUMMARY_KEYS = frozenset({"audited_packages", "vulnerabilities", "adverse_statuses"})

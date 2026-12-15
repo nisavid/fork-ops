@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import hashlib
+import inspect
 import json
 import os
 import shlex
@@ -3054,7 +3056,7 @@ def test_dependency_review_rejects_inputs_that_weaken_vulnerability_enforcement(
     assert observation["status"] == "failed"
 
 
-def test_workflow_yaml_loader_owns_yaml_1_2_boolean_resolution() -> None:
+def test_workflow_yaml_loader_resolves_yaml_1_2_booleans() -> None:
     loader = repository_control_adapters._Yaml12SafeLoader
     payload = """\
 on: push
@@ -3064,8 +3066,6 @@ disabled: FALSE
 mixed: True
 """
 
-    assert "yaml_implicit_resolvers" in vars(loader)
-    assert loader.yaml_implicit_resolvers is not yaml.SafeLoader.yaml_implicit_resolvers
     assert yaml.load(payload, Loader=loader) == {
         "on": "push",
         "yes": "off",
@@ -3075,6 +3075,45 @@ mixed: True
     }
     # The base loader keeps YAML 1.1 booleans, so the subclass did not mutate it.
     assert yaml.load("on: push\n", Loader=yaml.SafeLoader) == {True: "push"}
+
+
+def test_workflow_yaml_loader_binds_its_resolver_table_in_the_class_body() -> None:
+    # Pyrefly rejects replacing the inherited table after the class statement,
+    # and the behavior test above passes either way, so pin the structure here.
+    module = ast.parse(inspect.getsource(repository_control_adapters))
+    module_targets = [
+        node
+        for statement in module.body
+        if isinstance(statement, ast.Assign | ast.AnnAssign | ast.AugAssign)
+        for target in (
+            statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        )
+        for node in ast.walk(target)
+    ]
+    assert not any(
+        isinstance(node, ast.Attribute)
+        and node.attr == "yaml_implicit_resolvers"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "_Yaml12SafeLoader"
+        for node in module_targets
+    )
+    (loader_class,) = (
+        statement
+        for statement in module.body
+        if isinstance(statement, ast.ClassDef) and statement.name == "_Yaml12SafeLoader"
+    )
+    class_targets = [
+        target
+        for statement in loader_class.body
+        if isinstance(statement, ast.Assign | ast.AnnAssign)
+        for target in (
+            statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        )
+    ]
+    assert any(
+        isinstance(target, ast.Name) and target.id == "yaml_implicit_resolvers"
+        for target in class_targets
+    )
 
 
 @requires_git
