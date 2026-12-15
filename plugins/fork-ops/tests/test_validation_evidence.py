@@ -1592,11 +1592,12 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
         report = self._uv_audit_report([])
         malformed_reports: dict[str, object] = {
             "not-an-object": [],
-            "missing-collection": {"vulnerabilities": []},
+            "missing-adverse-statuses": {"vulnerabilities": []},
             "missing-advisories": {
                 key: value for key, value in report.items() if key != "vulnerabilities"
             },
             "advisories-not-a-list": {**report, "vulnerabilities": None},
+            "adverse-statuses-not-a-list": {**report, "adverse_statuses": None},
             "unknown-root-key": {**report, "ignored": []},
             "unknown-schema": {**report, "schema": {"version": "2"}},
             "summary-count-mismatch": {
