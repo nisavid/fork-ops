@@ -16,6 +16,7 @@ from threading import Event, Lock, current_thread, main_thread
 from typing import cast
 
 import pytest
+import yaml
 
 from fork_ops import repository_control_adapters
 from fork_ops.repository_control_adapters import (
@@ -3051,6 +3052,29 @@ def test_dependency_review_rejects_inputs_that_weaken_vulnerability_enforcement(
     observation = adapter.observe(_context(candidate_sha=candidate_sha))
 
     assert observation["status"] == "failed"
+
+
+def test_workflow_yaml_loader_owns_yaml_1_2_boolean_resolution() -> None:
+    loader = repository_control_adapters._Yaml12SafeLoader
+    payload = """\
+on: push
+yes: off
+enabled: true
+disabled: FALSE
+mixed: True
+"""
+
+    assert "yaml_implicit_resolvers" in vars(loader)
+    assert loader.yaml_implicit_resolvers is not yaml.SafeLoader.yaml_implicit_resolvers
+    assert yaml.load(payload, Loader=loader) == {
+        "on": "push",
+        "yes": "off",
+        "enabled": True,
+        "disabled": False,
+        "mixed": True,
+    }
+    # The base loader keeps YAML 1.1 booleans, so the subclass did not mutate it.
+    assert yaml.load("on: push\n", Loader=yaml.SafeLoader) == {True: "push"}
 
 
 @requires_git
