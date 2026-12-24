@@ -545,24 +545,31 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 check["id"]: check["command"] for check in installed_evidence["checks"]
             }
             # The hosted lane makes no virtual environment: host uv names only the
-            # trusted interpreter and unpacks into a separate private directory.
+            # trusted interpreter and fills a separate private directory in one call.
             self.assertEqual(installed_commands["clean_environment"], [])
+            self.assertEqual(installed_commands["install_wheel"], [])
+            install_wheel = next(
+                check for check in installed_evidence["checks"] if check["id"] == "install_wheel"
+            )
+            self.assertEqual(install_wheel["status"], "passed")
+            self.assertEqual(install_wheel["installed_by"], "sync_runtime_dependencies")
+            self.assertEqual(
+                install_wheel["wheel_sha256"],
+                hashlib.sha256(next(artifact_dir.glob("*.whl")).read_bytes()).hexdigest(),
+            )
             trusted_interpreters = {sys.executable, str(Path(sys.executable).resolve())}
             host_installed_commands = [
                 command for command in installed_commands.values() if command[:1] == ["uv"]
             ]
             self.assertEqual(
                 [command[1:3] for command in host_installed_commands],
-                [["export", "--locked"], ["pip", "sync"], ["pip", "install"]],
+                [["export", "--locked"], ["pip", "sync"]],
             )
             for command in host_installed_commands:
                 self.assertEqual(command.count("--python"), 1)
                 self.assertIn(command[command.index("--python") + 1], trusted_interpreters)
-            install_locations = {
-                command[command.index("--target") + 1] for command in host_installed_commands[1:]
-            }
-            self.assertEqual(len(install_locations), 1)
-            install_location = install_locations.pop()
+            sync_command = host_installed_commands[1]
+            install_location = sync_command[sync_command.index("--target") + 1]
             dependency_check_command = installed_commands["installed_dependency_check"]
             self.assertEqual(
                 dependency_check_command[-5:],
@@ -732,6 +739,9 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 "hash_policy": "required",
             }
 
+        def write_installed_requirements(*_: Path) -> str:
+            return "0" * 64
+
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             artifacts = root / "artifacts"
@@ -745,6 +755,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 {
                     "_run_command": run_command,
                     "_requirements_provenance": requirements_provenance,
+                    "_write_installed_requirements": write_installed_requirements,
                     "PYTHON_CONTAINER_IMAGES": {},
                 },
             ):
@@ -763,7 +774,42 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
         self.assertEqual(dependency_check["status"], "failed")
         self.assertEqual(dependency_check["command"], [])
         self.assertIn("No digest-pinned Linux container", dependency_check["stderr_tail"])
-        self.assertEqual([command[0] for command in commands], ["uv", "uv", "uv"])
+        self.assertEqual(
+            [command[1:3] for command in commands],
+            [["export", "--locked"], ["pip", "sync"]],
+        )
+
+    def test_hosted_sync_requirements_pin_the_candidate_wheel(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        write_installed_requirements = namespace["_write_installed_requirements"]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            locked = root / "runtime-requirements.txt"
+            locked_line = "anyio==4.0.0 --hash=sha256:" + "1" * 64
+            locked.write_text(locked_line, encoding="utf-8")
+            wheel = root / "fork_ops-0.1.0+${HOME} #x;y-py3-none-any.whl"
+            wheel.write_bytes(b"candidate wheel")
+            output = root / "installed-requirements.txt"
+
+            wheel_sha256 = write_installed_requirements(locked, wheel, output)
+
+            self.assertEqual(wheel_sha256, hashlib.sha256(b"candidate wheel").hexdigest())
+            self.assertEqual(
+                output.read_text(encoding="utf-8").splitlines(),
+                [
+                    locked_line,
+                    f"fork-ops @ {root.resolve().as_uri()}/"
+                    "fork_ops-0.1.0%2B%24%7BHOME%7D%20%23x%3By-py3-none-any.whl"
+                    f" --hash=sha256:{wheel_sha256}",
+                ],
+            )
+            locked.write_text("Fork_Ops==9.9 --hash=sha256:" + "2" * 64 + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "already names the candidate"):
+                write_installed_requirements(locked, wheel, output)
+            locked.write_text(locked_line + " \\\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "continued line"):
+                write_installed_requirements(locked, wheel, output)
 
     def test_hosted_locked_workspace_modes_keep_the_closed_source_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -4272,28 +4318,34 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     separate_location = []
                     if sys.argv[5:6] == ["--target"]:
                         separate_location = sys.argv[5:7]
-                        if sys.argv[4] not in {{
-                            sys.executable,
-                            str(Path(sys.executable).resolve()),
-                        }} or not Path(sys.argv[6]).is_dir():
+                        pinned_wheel = Path(sys.argv[-1]).read_text().splitlines()[-1]
+                        if (
+                            sys.argv[4]
+                            not in {{sys.executable, str(Path(sys.executable).resolve())}}
+                            or not Path(sys.argv[6]).is_dir()
+                            or any(Path(sys.argv[6]).iterdir())
+                            or not pinned_wheel.startswith("fork-ops @ file:///")
+                            or ".whl --hash=sha256:" not in pinned_wheel
+                        ):
                             print(
                                 f"unexpected fake uv pip sync argv: {{sys.argv[1:]!r}}",
                                 file=sys.stderr,
                             )
                             raise SystemExit(97)
+                    # The hosted sync omits `--strict`, so uv does not read the
+                    # filled location back as an environment.
                     expected = [
                         "pip",
                         "sync",
                         "--python",
                         sys.argv[4],
-                        *separate_location,
-                        "--strict",
+                        *(separate_location or ["--strict"]),
                         "--require-hashes",
                         "--only-binary",
                         ":all:",
                         sys.argv[-1],
                     ]
-                    if len(sys.argv) != 10 + len(separate_location) or sys.argv[1:] != expected:
+                    if sys.argv[1:] != expected:
                         print(
                             f"unexpected fake uv pip sync argv: {{sys.argv[1:]!r}}",
                             file=sys.stderr,
@@ -4306,26 +4358,11 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 if len(sys.argv) > 2 and sys.argv[1:3] == ["pip", "install"]:
                     import os
 
-                    from pathlib import Path
-
-                    separate_location = []
-                    if sys.argv[5:6] == ["--target"]:
-                        separate_location = sys.argv[5:7]
-                        if sys.argv[4] not in {{
-                            sys.executable,
-                            str(Path(sys.executable).resolve()),
-                        }} or not Path(sys.argv[6]).is_dir():
-                            print(
-                                f"unexpected fake uv pip install argv: {{sys.argv[1:]!r}}",
-                                file=sys.stderr,
-                            )
-                            raise SystemExit(97)
                     expected = [
                         "pip",
                         "install",
                         "--python",
                         sys.argv[4],
-                        *separate_location,
                         "--strict",
                         "--no-deps",
                         "--no-index",
@@ -4333,7 +4370,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                         ":all:",
                         sys.argv[-1],
                     ]
-                    if len(sys.argv) != 11 + len(separate_location) or sys.argv[1:] != expected:
+                    if len(sys.argv) != 11 or sys.argv[1:] != expected:
                         print(
                             f"unexpected fake uv pip install argv: {{sys.argv[1:]!r}}",
                             file=sys.stderr,

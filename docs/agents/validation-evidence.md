@@ -50,14 +50,15 @@ The modes are:
   does this in a clean virtual environment and exercises that environment
   directly. Hosted validation, and any run given release preflight evidence,
   creates no virtual environment: host uv is pointed only at the trusted
-  interpreter and unpacks the distributions into a separate private
-  directory. That directory is mounted read-only into a digest-pinned Python
-  container. One check also receives the trusted uv executable, read-only, and
-  uses it to check dependency consistency. The other checks receive the
-  expected schema instead: the verifier records the installed distribution
-  graph, checks the installed CLI and packaged schema, and uses an MCP client
-  over stdio to initialize, list tools, call `fork_ops_schema`, and close the
-  server cleanly.
+  interpreter and, in one sync, unpacks the locked distributions and the
+  hash-pinned candidate wheel into a new private directory, which host uv is
+  not given again. That directory is mounted read-only into a digest-pinned
+  Python container. One check also receives the trusted uv executable,
+  read-only, and uses it to check dependency consistency. The other checks
+  receive the expected schema instead: the verifier records the installed
+  distribution graph, checks the installed CLI and packaged schema, and uses
+  an MCP client over stdio to initialize, list tools, call `fork_ops_schema`,
+  and close the server cleanly.
 
 The `build` dependency group contains exact setuptools and wheel inputs. The
 `test` group contains pytest and coverage.py, while `development` contains
@@ -154,28 +155,38 @@ hashed build requirements pass. Fresh resolution and provider audit remain expli
 workspace-enabled lock identity.
 
 Under `--execution-boundary container`, no host process runs, or points uv
-at, an interpreter in a tree that already holds candidate-chosen
-distributions. The scope-inventory exports and marker projections name the
-trusted interpreter.
+at, an interpreter or environment in a tree that already holds
+candidate-chosen distributions. Every mode works on a verifier-made snapshot
+of the candidate that leaves out every `.venv` path, so host uv finds no
+candidate-supplied environment beside the project; the scope-inventory exports
+and marker projections also name the trusted interpreter.
 Hosted installed validation divides its work at the network boundary.
-Fetching the hash-locked runtime wheels needs the network, so that sync stays
-in host uv, which also unpacks the candidate wheel; both only write files into
-the private install directory. Nothing on the host runs a program from that
-directory or names an interpreter inside it; the dependency-consistency check
+Fetching the hash-locked runtime wheels needs the network, so the installation
+stays in host uv: one sync, given only the trusted interpreter, fills a new,
+empty private directory with the locked runtime wheels and the candidate
+wheel, which the verifier adds to that sync's requirements pinned by its
+SHA-256. That call only writes files: it is not asked to validate what it
+installed. After it, no host process is given the directory, runs a program
+from it, or names an interpreter inside it; the dependency-consistency check
 and every candidate import run in the network-less container. Host uv still
 parses the candidate wheel and the locked wheels. The hosted source and build
-lanes still give host uv a fresh environment for their locked, hash-required
-dependencies: host uv names that environment's interpreter only for the one
-sync that fills it, while it is still empty, and no host process names or runs
-it afterwards. `uv audit` accepts no interpreter option, so that call names
-none.
+lanes still give host uv a fresh virtual environment for their locked,
+hash-required dependencies: host uv names that environment's interpreter only
+for the one sync that fills it, while it is still empty, and no host process
+names or runs it afterwards. That relies on uv consulting the interpreter only
+before it unpacks anything. Those two syncs keep `--strict`, so within the
+same call uv reads back the metadata of what it installed.
 
-The test suite checks this boundary against the real uv executable, with
-deliberately misbehaving wheels. Those tests run only where the trusted
-producer provides that executable: the hosted candidate test container, which
-has no network and receives the exact trusted uv read-only at a fixed path
-outside `PATH`. Elsewhere they skip, and they fail without installing anything
-if a network interface other than loopback is up or its state cannot be read.
+The test suite checks the host side of hosted installed validation against the
+real uv executable, with deliberately misbehaving wheels: no host process runs
+an installed file, every host uv call names only the trusted interpreter, and
+host uv is given the install directory once, while it is empty. Those tests do
+not cover the source and build lanes or the container stages. They run only
+where the trusted producer provides that executable: the hosted candidate test
+container, which has no network and receives the exact trusted uv read-only at
+a fixed path outside `PATH`. Elsewhere they skip, and they fail without
+installing anything if a network interface other than loopback is up or its
+state cannot be read.
 
 Every host-side repository query uses one absolute, hash-stable Git executable
 under a minimal environment. Repository and global configuration cannot enable

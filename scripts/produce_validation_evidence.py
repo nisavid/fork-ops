@@ -3690,17 +3690,21 @@ def _installed_checks_in_environment(
     python_minor = _python_minor(interpreter)
     container_image = PYTHON_CONTAINER_IMAGES.get(python_minor)
     runtime_requirements = environment.parent / "runtime-requirements.txt"
+    installed_requirements = environment.parent / "installed-requirements.txt"
     if release_container:
         # The container boundary creates no virtual environment on the host. Host uv
-        # is pointed only at the trusted interpreter and unpacks distributions into a
-        # plain private directory. No host process runs a program from that directory
-        # or names an interpreter inside it; its files load only inside the container.
+        # is pointed only at the trusted interpreter and fills a new, empty private
+        # directory in one call. That call omits `--strict`, which would make uv read
+        # the filled directory back as an environment; the container's dependency
+        # check covers it. Afterwards no host process is given the directory, runs a
+        # program from it, or names an interpreter inside it; its files load only
+        # inside the container.
         site_packages = environment
-        install_location = ["--python", interpreter, "--target", str(site_packages)]
+        sync_location = ["--python", interpreter, "--target", str(site_packages)]
         checks = [_private_install_location_check(site_packages)]
     else:
         site_packages = environment / "lib" / f"python{python_minor}" / "site-packages"
-        install_location = ["--python", str(environment_python)]
+        sync_location = ["--python", str(environment_python), "--strict"]
         checks = [
             _run_command(
                 "clean_environment",
@@ -3756,7 +3760,31 @@ def _installed_checks_in_environment(
                 "hash_policy": exported["hash_policy"],
             }
     checks.append(constraints_check)
-    if constraints_check["status"] == "passed" and checks[0]["status"] == "passed":
+    sync_requirements = runtime_requirements
+    wheel_sha256 = ""
+    wheel_pin_error = ""
+    sync_ready = constraints_check["status"] == "passed" and checks[0]["status"] == "passed"
+    if sync_ready and release_container:
+        # One sync installs the locked dependencies and the candidate wheel, so host
+        # uv never works on a directory that already holds candidate files.
+        try:
+            wheel_sha256 = _write_installed_requirements(
+                runtime_requirements,
+                wheels[0],
+                installed_requirements,
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            wheel_pin_error = str(exc)
+        sync_requirements = installed_requirements
+    if wheel_pin_error:
+        sync_check = _blocked_check(
+            "sync_runtime_dependencies",
+            ["runtime_dependency_lock"],
+            ["runtime.sync_exact_hashed_graph"],
+            "Runtime sync was not executed because the wheel could not be pinned: "
+            + wheel_pin_error,
+        )
+    elif sync_ready:
         sync_check = _run_command(
             "sync_runtime_dependencies",
             ["runtime_dependency_lock"],
@@ -3765,12 +3793,11 @@ def _installed_checks_in_environment(
                 "uv",
                 "pip",
                 "sync",
-                *install_location,
-                "--strict",
+                *sync_location,
                 "--require-hashes",
                 "--only-binary",
                 ":all:",
-                str(runtime_requirements),
+                str(sync_requirements),
             ],
             cwd=repo,
             env=subprocess_env,
@@ -3783,7 +3810,9 @@ def _installed_checks_in_environment(
             "Runtime sync was not executed because the environment or export failed.",
         )
     checks.append(sync_check)
-    if sync_check["status"] == "passed":
+    if release_container:
+        install_check = _wheel_installed_by_sync_check(sync_check, wheel_sha256)
+    elif sync_check["status"] == "passed":
         install_check = _run_command(
             "install_wheel",
             ["installed_wheel", "candidate_packaging"],
@@ -3792,7 +3821,8 @@ def _installed_checks_in_environment(
                 "uv",
                 "pip",
                 "install",
-                *install_location,
+                "--python",
+                str(environment_python),
                 "--strict",
                 "--no-deps",
                 "--no-index",
@@ -4069,12 +4099,16 @@ def _installed_checks_in_environment(
     return checks, runtime_provenance
 
 
-def _private_install_location_check(location: Path) -> dict[str, Any]:
-    """Create the empty private directory that receives the hosted installation."""
-    check: dict[str, Any] = {
-        "id": "clean_environment",
-        "behavior_classes": ["installed_wheel"],
-        "required_ids": ["installed.clean_environment"],
+def _verifier_check(
+    check_id: str,
+    behavior_classes: list[str],
+    required_ids: list[str],
+) -> dict[str, Any]:
+    """Return a passed record for a step that the verifier performs without a command."""
+    return {
+        "id": check_id,
+        "behavior_classes": behavior_classes,
+        "required_ids": required_ids,
         "status": "passed",
         "exit_code": 0,
         "duration_ms": 0,
@@ -4084,6 +4118,15 @@ def _private_install_location_check(location: Path) -> dict[str, Any]:
         "stdout_sha256": hashlib.sha256(b"").hexdigest(),
         "timed_out": False,
     }
+
+
+def _private_install_location_check(location: Path) -> dict[str, Any]:
+    """Create the empty private directory that receives the hosted installation."""
+    check = _verifier_check(
+        "clean_environment",
+        ["installed_wheel"],
+        ["installed.clean_environment"],
+    )
     try:
         # Creation fails when anything already has this name, so the directory is new.
         location.mkdir()
@@ -4092,6 +4135,55 @@ def _private_install_location_check(location: Path) -> dict[str, Any]:
         check["status"] = "failed"
         check["exit_code"] = 1
         check["stderr_tail"] = f"Private install location could not be created: {exc}"
+    return check
+
+
+def _write_installed_requirements(
+    runtime_requirements: Path,
+    wheel: Path,
+    output: Path,
+) -> str:
+    """Write the locked runtime requirements plus the candidate wheel, pinned by its hash.
+
+    The wheel reference is a percent-encoded file URL that the verifier builds, so
+    nothing in the wheel's name is read as requirements syntax.
+    """
+    if "fork-ops" in _normalized_requirement_names(runtime_requirements):
+        raise ValueError("Runtime export already names the candidate distribution")
+    wheel_sha256 = _sha256(wheel)
+    locked = _read_text(runtime_requirements)
+    if locked.rstrip().endswith("\\"):
+        raise ValueError("Runtime export ends inside a continued line")
+    separator = "" if locked.endswith("\n") else "\n"
+    output.write_text(
+        f"{locked}{separator}fork-ops @ {wheel.resolve().as_uri()} --hash=sha256:{wheel_sha256}\n",
+        encoding="utf-8",
+    )
+    return wheel_sha256
+
+
+def _wheel_installed_by_sync_check(
+    sync_check: dict[str, Any],
+    wheel_sha256: str,
+) -> dict[str, Any]:
+    """Record the candidate wheel's installation, which the hosted runtime sync performs.
+
+    That sync installs exactly the listed requirements and resolves nothing.
+    """
+    if sync_check["status"] != "passed":
+        return _blocked_check(
+            "install_wheel",
+            ["installed_wheel", "candidate_packaging"],
+            ["installed.wheel_no_dependency_resolution"],
+            "The wheel was not installed because the runtime sync that carries it failed.",
+        )
+    check = _verifier_check(
+        "install_wheel",
+        ["installed_wheel", "candidate_packaging"],
+        ["installed.wheel_no_dependency_resolution"],
+    )
+    check["installed_by"] = "sync_runtime_dependencies"
+    check["wheel_sha256"] = wheel_sha256
     return check
 
 

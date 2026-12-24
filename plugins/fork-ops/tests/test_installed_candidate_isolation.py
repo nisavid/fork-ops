@@ -1,4 +1,7 @@
-"""Check on real uv that host-side installed validation never runs candidate-written files.
+"""Check on real uv that host-side installed validation keeps off candidate-written files.
+
+Host uv may fill the private install location once, while it is empty; no host
+process may run a file from it or be given it again.
 
 These tests install deliberately misbehaving wheels, so they run only where the
 trusted producer provides a real uv executable inside a container without a
@@ -19,7 +22,7 @@ import sys
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -31,6 +34,18 @@ PYTHON_TAG = f"python{sys.version_info.major}.{sys.version_info.minor}"
 INTERFACE_UP = 0x1
 
 WheelFiles = dict[str, tuple[bytes, int]]
+
+
+class HostRun(NamedTuple):
+    """What the producer's installed checks did on the host."""
+
+    checks: list[dict[str, Any]]
+    host_commands: list[list[str]]
+    # Host commands that named the install location when it already held files.
+    commands_on_filled_location: list[list[str]]
+    marker: Path
+    environment: Path
+    interpreter: str
 
 
 @pytest.fixture
@@ -189,7 +204,7 @@ def _run_host_installed_checks(
     *,
     dependency_kind: str = "benign",
     wheel_kind: str = "benign",
-) -> tuple[list[dict[str, Any]], list[list[str]], Path, Path, str]:
+) -> HostRun:
     """Run the producer's installed checks on real uv; container stages are not run."""
     marker = root / "marker"
     environment = root / "private" / "environment"
@@ -211,6 +226,7 @@ def _run_host_installed_checks(
     monkeypatch.setitem(producer_globals, "_TRUSTED_UV_SHA256", producer_globals["_sha256"](uv))
     run_command: Callable[..., dict[str, Any]] = producer_globals["_run_command"]
     host_commands: list[list[str]] = []
+    commands_on_filled_location: list[list[str]] = []
 
     def record_host_command(
         check_id: str,
@@ -227,6 +243,8 @@ def _run_host_installed_checks(
                 "Container stages are outside this host-side test.",
             )
         host_commands.append(list(command))
+        if str(environment) in command and environment.is_dir() and any(environment.iterdir()):
+            commands_on_filled_location.append(list(command))
         return run_command(check_id, behavior_classes, required_ids, command, **options)
 
     monkeypatch.setitem(producer_globals, "_run_command", record_host_command)
@@ -251,7 +269,14 @@ def _run_host_installed_checks(
             subprocess_env,
             release_container=True,
         )
-    return checks, host_commands, marker, environment, interpreter
+    return HostRun(
+        checks,
+        host_commands,
+        commands_on_filled_location,
+        marker,
+        environment,
+        interpreter,
+    )
 
 
 def _misdirected_host_commands(
@@ -310,16 +335,18 @@ def test_host_never_runs_files_installed_from_the_candidate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    checks, host_commands, marker, environment, interpreter = _run_host_installed_checks(
+    run = _run_host_installed_checks(
         tmp_path,
         real_uv,
         monkeypatch,
         dependency_kind=kind if route == "locked-dependency" else "benign",
         wheel_kind=kind if route == "candidate-wheel" else "benign",
     )
+    checks, marker, environment = run.checks, run.marker, run.environment
 
     assert not marker.exists(), "a host process executed a file that the candidate supplied"
-    assert _misdirected_host_commands(host_commands, environment, interpreter) == []
+    assert _misdirected_host_commands(run.host_commands, environment, run.interpreter) == []
+    assert run.commands_on_filled_location == []
     refusals = [
         check["stderr_tail"]
         for check in checks
@@ -343,3 +370,23 @@ def test_host_never_runs_files_installed_from_the_candidate(
     # The installed file is live, so the marker would exist if a host process had used it.
     _run_installed_file(kind, environment)
     assert marker.exists(), "the control did not run the installed file"
+
+
+def test_host_uv_fills_the_install_location_in_one_call(
+    real_uv: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _run_host_installed_checks(tmp_path, real_uv, monkeypatch)
+
+    host_checks = [check for check in run.checks if check["command"]]
+    assert [check["status"] for check in host_checks] == ["passed"] * len(host_checks), run.checks
+    installed = {path.name for path in run.environment.iterdir()}
+    assert "fork_ops-0.1.0.dist-info" in installed
+    assert f"{DEPENDENCY.replace('-', '_')}-1.0.dist-info" in installed
+    # Once the location holds candidate-chosen files, host uv is never given it again.
+    given_location = [command for command in run.host_commands if str(run.environment) in command]
+    assert [command[:3] for command in given_location] == [["uv", "pip", "sync"]]
+    # With `--strict`, uv would read the filled location back as an environment.
+    assert "--strict" not in given_location[0]
+    assert run.commands_on_filled_location == []
