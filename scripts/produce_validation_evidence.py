@@ -147,6 +147,7 @@ RELEASE_PREFLIGHT_KEY_BYTES = 32
 RELEASE_PREFLIGHT_RECEIPT_VERSION = "1.0"
 _COMMAND_TIMEOUT_SECONDS = DEFAULT_COMMAND_TIMEOUT_SECONDS
 _VALIDATION_DEADLINE: float | None = None
+REAL_UV_TEST_VARIABLE = "FORK_OPS_VALIDATION_REAL_UV"
 _TRUSTED_UV_EXECUTABLE: Path | None = None
 _TRUSTED_UV_SHA256 = ""
 _TRUSTED_GIT_EXECUTABLE: Path | None = None
@@ -1163,6 +1164,7 @@ def _source_candidate_container_command(
     python_args: list[str],
     *,
     executable_test_temp: bool = False,
+    test_uv: Path | None = None,
     scratch: Path | None = None,
 ) -> list[str]:
     command = [
@@ -1180,6 +1182,14 @@ def _source_candidate_container_command(
             (
                 "--tmpfs=/test-tmp:rw,exec,nosuid,nodev,size=256m,mode=1777",
                 "--env=TMPDIR=/test-tmp",
+            )
+        )
+    if test_uv is not None:
+        # The candidate test suite checks installation behavior against the real uv.
+        command.extend(
+            (
+                f"--mount=type=bind,src={test_uv},dst=/opt/fork-ops/uv,readonly",
+                f"--env={REAL_UV_TEST_VARIABLE}=/opt/fork-ops/uv",
             )
         )
     if scratch is not None:
@@ -1921,6 +1931,7 @@ def _source_checks_in_boundary(
         scope_inventory
         or _package_scope_inventory_check(
             repo,
+            interpreter,
             subprocess_env=process_environment,
         )
     )
@@ -2006,6 +2017,7 @@ def _source_checks_in_boundary(
                         "-q",
                     ],
                     executable_test_temp=True,
+                    test_uv=_trusted_uv_executable(),
                     scratch=coverage_dir,
                 )
                 if candidate_boundary is not None
@@ -2879,6 +2891,7 @@ def _fresh_source_checks(
             with _minimal_subprocess_environment(Path(inventory_dir)) as environment:
                 scope_inventory = _package_scope_inventory_check(
                     snapshot,
+                    interpreter,
                     subprocess_env=environment,
                 )
         lock_digest = _sha256(snapshot / "uv.lock")
@@ -2985,6 +2998,7 @@ def _normalized_requirement_versions(path: Path) -> dict[str, str]:
 
 def _package_scope_inventory_check(
     repo: Path,
+    interpreter: str,
     *,
     subprocess_env: dict[str, str] | None = None,
 ) -> tuple[
@@ -3034,6 +3048,8 @@ def _package_scope_inventory_check(
                         "--no-header",
                         "--output-file",
                         str(locked_export_path),
+                        "--python",
+                        interpreter,
                     ],
                     cwd=repo,
                     env=subprocess_env,
@@ -3070,6 +3086,8 @@ def _package_scope_inventory_check(
                         "--generate-hashes",
                         "--output-file",
                         str(resolved_scope_path),
+                        "--python",
+                        interpreter,
                     ],
                     cwd=repo,
                     env=subprocess_env,
@@ -3671,18 +3689,28 @@ def _installed_checks_in_environment(
     mcp_server = scripts_dir / ("fork-ops-mcp.exe" if os.name == "nt" else "fork-ops-mcp")
     python_minor = _python_minor(interpreter)
     container_image = PYTHON_CONTAINER_IMAGES.get(python_minor)
-    site_packages = environment / "lib" / f"python{python_minor}" / "site-packages"
     runtime_requirements = environment.parent / "runtime-requirements.txt"
-    checks = [
-        _run_command(
-            "clean_environment",
-            ["installed_wheel"],
-            ["installed.clean_environment"],
-            ["uv", "venv", "--python", interpreter, str(environment)],
-            cwd=repo,
-            env=subprocess_env,
-        )
-    ]
+    if release_container:
+        # The container boundary creates no virtual environment on the host. Host uv
+        # is pointed only at the trusted interpreter and unpacks distributions into a
+        # plain private directory. No host process runs a program from that directory
+        # or names an interpreter inside it; its files load only inside the container.
+        site_packages = environment
+        install_location = ["--python", interpreter, "--target", str(site_packages)]
+        checks = [_private_install_location_check(site_packages)]
+    else:
+        site_packages = environment / "lib" / f"python{python_minor}" / "site-packages"
+        install_location = ["--python", str(environment_python)]
+        checks = [
+            _run_command(
+                "clean_environment",
+                ["installed_wheel"],
+                ["installed.clean_environment"],
+                ["uv", "venv", "--python", interpreter, str(environment)],
+                cwd=repo,
+                env=subprocess_env,
+            )
+        ]
     constraints_check = _run_command(
         "runtime_constraints",
         ["runtime_dependency_lock"],
@@ -3737,8 +3765,7 @@ def _installed_checks_in_environment(
                 "uv",
                 "pip",
                 "sync",
-                "--python",
-                str(environment_python),
+                *install_location,
                 "--strict",
                 "--require-hashes",
                 "--only-binary",
@@ -3765,8 +3792,7 @@ def _installed_checks_in_environment(
                 "uv",
                 "pip",
                 "install",
-                "--python",
-                str(environment_python),
+                *install_location,
                 "--strict",
                 "--no-deps",
                 "--no-index",
@@ -3785,29 +3811,37 @@ def _installed_checks_in_environment(
             "Wheel installation was not executed because runtime sync failed.",
         )
     checks.append(install_check)
-    dependency_check = (
-        _run_command(
-            "installed_dependency_check",
-            ["runtime_dependency_lock"],
-            ["runtime.installed_dependency_consistency"],
-            [
-                "uv",
-                "pip",
-                "check",
-                "--python",
-                str(environment_python),
-            ],
-            cwd=repo,
-            env=subprocess_env,
-        )
-        if install_check["status"] == "passed"
-        else _blocked_check(
+    if install_check["status"] != "passed":
+        dependency_check = _blocked_check(
             "installed_dependency_check",
             ["runtime_dependency_lock"],
             ["runtime.installed_dependency_consistency"],
             "Dependency check was not executed because wheel installation failed.",
         )
-    )
+    elif release_container and (container_image is None or os.name == "nt"):
+        dependency_check = _blocked_check(
+            "installed_dependency_check",
+            ["runtime_dependency_lock"],
+            ["runtime.installed_dependency_consistency"],
+            f"No digest-pinned Linux container is defined for Python {python_minor}.",
+        )
+    else:
+        dependency_check = _run_command(
+            "installed_dependency_check",
+            ["runtime_dependency_lock"],
+            ["runtime.installed_dependency_consistency"],
+            (
+                _installed_dependency_check_container_command(
+                    site_packages,
+                    container_image or "",
+                    python_minor,
+                )
+                if release_container
+                else ["uv", "pip", "check", "--python", str(environment_python)]
+            ),
+            cwd=repo,
+            env=subprocess_env,
+        )
     checks.append(dependency_check)
     if release_container and install_check["status"] == "passed":
         site_packages.mkdir(parents=True, exist_ok=True)
@@ -4033,6 +4067,55 @@ def _installed_checks_in_environment(
         else:
             check.setdefault("environment_policy", "explicit_minimal")
     return checks, runtime_provenance
+
+
+def _private_install_location_check(location: Path) -> dict[str, Any]:
+    """Create the empty private directory that receives the hosted installation."""
+    check: dict[str, Any] = {
+        "id": "clean_environment",
+        "behavior_classes": ["installed_wheel"],
+        "required_ids": ["installed.clean_environment"],
+        "status": "passed",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "command": [],
+        "stdout_tail": "",
+        "stderr_tail": "",
+        "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+        "timed_out": False,
+    }
+    try:
+        # Creation fails when anything already has this name, so the directory is new.
+        location.mkdir()
+        location.chmod(0o755)
+    except OSError as exc:
+        check["status"] = "failed"
+        check["exit_code"] = 1
+        check["stderr_tail"] = f"Private install location could not be created: {exc}"
+    return check
+
+
+def _installed_dependency_check_container_command(
+    site_packages: Path,
+    image: str,
+    python_minor: str,
+) -> list[str]:
+    """Check the installation with trusted uv and the image's interpreter, off the host."""
+    return [
+        *_candidate_container_base(),
+        "--env=UV_NO_CONFIG=1",
+        "--env=UV_PYTHON_DOWNLOADS=never",
+        "--mount=type=bind,"
+        f"src={site_packages},"
+        f"dst=/usr/local/lib/python{python_minor}/site-packages,readonly",
+        f"--mount=type=bind,src={_trusted_uv_executable()},dst=/opt/fork-ops/uv,readonly",
+        image,
+        "/opt/fork-ops/uv",
+        "pip",
+        "check",
+        "--python",
+        "/usr/local/bin/python",
+    ]
 
 
 def _container_command(

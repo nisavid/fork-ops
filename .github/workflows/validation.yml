@@ -5,6 +5,8 @@ on:
   # only as candidate data and is never used as a host-side producer. This
   # activates only after this workflow exists on the default branch.
   pull_request_target:
+    branches:
+      - main
   push:
     branches:
       - main

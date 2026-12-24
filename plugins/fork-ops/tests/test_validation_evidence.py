@@ -531,6 +531,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     "pytest",
                     "pyrefly_strict",
                     "schema_parity",
+                    "installed_dependency_check",
                     "container_python_identity",
                     "installed_graph",
                     "installed_cli",
@@ -540,6 +541,50 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             ]
             candidate_commands.append(build_check["command"])
             self.assertTrue(candidate_commands)
+            installed_commands = {
+                check["id"]: check["command"] for check in installed_evidence["checks"]
+            }
+            # The hosted lane makes no virtual environment: host uv names only the
+            # trusted interpreter and unpacks into a separate private directory.
+            self.assertEqual(installed_commands["clean_environment"], [])
+            trusted_interpreters = {sys.executable, str(Path(sys.executable).resolve())}
+            host_installed_commands = [
+                command for command in installed_commands.values() if command[:1] == ["uv"]
+            ]
+            self.assertEqual(
+                [command[1:3] for command in host_installed_commands],
+                [["export", "--locked"], ["pip", "sync"], ["pip", "install"]],
+            )
+            for command in host_installed_commands:
+                self.assertEqual(command.count("--python"), 1)
+                self.assertIn(command[command.index("--python") + 1], trusted_interpreters)
+            install_locations = {
+                command[command.index("--target") + 1] for command in host_installed_commands[1:]
+            }
+            self.assertEqual(len(install_locations), 1)
+            install_location = install_locations.pop()
+            dependency_check_command = installed_commands["installed_dependency_check"]
+            self.assertEqual(
+                dependency_check_command[-5:],
+                ["/opt/fork-ops/uv", "pip", "check", "--python", "/usr/local/bin/python"],
+            )
+            self.assertIn(
+                "--mount=type=bind,"
+                f"src={install_location},"
+                f"dst=/usr/local/lib/python{source_python_minor}/site-packages,readonly",
+                dependency_check_command,
+            )
+            for check_id in (
+                "installed_graph",
+                "installed_cli",
+                "installed_schema",
+                "mcp_protocol",
+            ):
+                self.assertIn(
+                    "--mount=type=bind,"
+                    f"src={install_location},dst=/opt/fork-ops/site-packages,readonly",
+                    installed_commands[check_id],
+                )
             for command in candidate_commands:
                 self.assertEqual(command[0:2], ["docker", "run"])
                 self.assertIn("--network=none", command)
@@ -641,6 +686,17 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777",
                 pytest_command,
             )
+            # Only the candidate test suite receives the trusted uv, read-only and off
+            # PATH, for its checks against the real installer.
+            self.assertIn("--env=FORK_OPS_VALIDATION_REAL_UV=/opt/fork-ops/uv", pytest_command)
+            self.assertEqual(
+                [
+                    argument.endswith(",dst=/opt/fork-ops/uv,readonly")
+                    for argument in pytest_command
+                    if "dst=/opt/fork-ops/uv" in argument
+                ],
+                [True],
+            )
             for check_id, command in source_container_commands.items():
                 if check_id == "pytest":
                     continue
@@ -649,6 +705,65 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     command,
                 )
                 self.assertNotIn("--env=TMPDIR=/test-tmp", command)
+                self.assertFalse(any("/opt/fork-ops/uv" in argument for argument in command))
+
+    def test_hosted_dependency_check_is_blocked_without_a_pinned_image(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        installed_checks = namespace["_installed_checks_in_environment"]
+        commands: list[list[str]] = []
+
+        def run_command(
+            check_id: str,
+            behavior_classes: list[str],
+            required_ids: list[str],
+            command: list[str],
+            **_: object,
+        ) -> dict[str, Any]:
+            commands.append(command)
+            check = namespace["_blocked_check"](check_id, behavior_classes, required_ids, "")
+            check.update(status="passed", exit_code=0, command=command)
+            return check
+
+        def requirements_provenance(_path: Path, scope: str) -> dict[str, Any]:
+            return {
+                "scope": scope,
+                "sha256": "",
+                "requirement_count": 0,
+                "hash_policy": "required",
+            }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            (artifacts / "fork_ops-0.1.0-py3-none-any.whl").write_bytes(b"")
+            schema = root / "plugins" / "fork-ops" / "schema" / "fork-ops.schema.json"
+            schema.parent.mkdir(parents=True)
+            schema.write_text("{}\n", encoding="utf-8")
+            with mock.patch.dict(
+                installed_checks.__globals__,
+                {
+                    "_run_command": run_command,
+                    "_requirements_provenance": requirements_provenance,
+                    "PYTHON_CONTAINER_IMAGES": {},
+                },
+            ):
+                checks, _ = installed_checks(
+                    root,
+                    sys.executable,
+                    artifacts,
+                    root / "environment",
+                    {},
+                    release_container=True,
+                )
+
+        by_id = {check["id"]: check for check in checks}
+        self.assertEqual(by_id["install_wheel"]["status"], "passed")
+        dependency_check = by_id["installed_dependency_check"]
+        self.assertEqual(dependency_check["status"], "failed")
+        self.assertEqual(dependency_check["command"], [])
+        self.assertIn("No digest-pinned Linux container", dependency_check["stderr_tail"])
+        self.assertEqual([command[0] for command in commands], ["uv", "uv", "uv"])
 
     def test_hosted_locked_workspace_modes_keep_the_closed_source_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -861,8 +976,11 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 if command[:3] == ["uv", "pip", "compile"]
             ]
             self.assertEqual(len(scope_exports), 20)
-            self.assertTrue(all("--python" not in command for command in scope_exports))
             self.assertEqual(len(marker_projections), 20)
+            trusted_interpreters = {sys.executable, str(Path(sys.executable).resolve())}
+            for command in [*scope_exports, *marker_projections]:
+                self.assertEqual(command.count("--python"), 1)
+                self.assertIn(command[command.index("--python") + 1], trusted_interpreters)
             self.assertEqual(
                 {
                     minor: sum(
@@ -996,7 +1114,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
     def test_workflow_pinned_uv_projects_universal_lock_markers_per_minor(self) -> None:
         uv = shutil.which("uv")
         if uv is None:
-            self.skipTest("The candidate container intentionally does not contain uv")
+            self.skipTest("The candidate container intentionally does not provide uv on PATH")
         version = subprocess.run(
             [uv, "--version"],
             check=False,
@@ -1035,6 +1153,8 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     "--no-header",
                     "--output-file",
                     str(locked),
+                    "--python",
+                    sys.executable,
                 ],
                 cwd=REPOSITORY_ROOT,
                 env=environment,
@@ -1062,6 +1182,8 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                             "--generate-hashes",
                             "--output-file",
                             str(projected),
+                            "--python",
+                            sys.executable,
                         ],
                         cwd=REPOSITORY_ROOT,
                         env=environment,
@@ -3388,7 +3510,10 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
 
         self.assertTrue(action_references)
         self.assertTrue(all(re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref) for ref in action_references))
-        self.assertIn("  pull_request_target:\n", workflows[0])
+        self.assertIn(
+            "  pull_request_target:\n    branches:\n      - main\n  push:\n",
+            workflows[0],
+        )
         self.assertNotIn("  pull_request:\n", workflows[0])
         self.assertIn(
             "activates only after this workflow exists on the default branch",
@@ -3952,14 +4077,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                         )
                         raise SystemExit(97)
                     output_value = export_args[export_args.index("--output-file") + 1]
-                    scope_inventory_export = "fork-ops-package-scopes-" in output_value
-                    if scope_inventory_export and "--python" in export_args:
-                        print(
-                            "scope inventory export unexpectedly required an installed interpreter",
-                            file=sys.stderr,
-                        )
-                        raise SystemExit(97)
-                    if not scope_inventory_export and export_args.count("--python") != 1:
+                    if export_args.count("--python") != 1:
                         print(
                             f"unexpected fake uv export argv: {{export_args!r}}",
                             file=sys.stderr,
@@ -4114,9 +4232,16 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                         "--no-annotate",
                         "--generate-hashes",
                         "--output-file",
+                        sys.argv[13],
+                        "--python",
                         sys.argv[-1],
                     ]
-                    if len(sys.argv) != 14 or sys.argv[1:] != expected:
+                    if (
+                        len(sys.argv) != 16
+                        or sys.argv[1:] != expected
+                        or sys.argv[-1]
+                        not in {{sys.executable, str(Path(sys.executable).resolve())}}
+                    ):
                         print(
                             f"unexpected fake uv pip compile argv: {{sys.argv[1:]!r}}",
                             file=sys.stderr,
@@ -4137,23 +4262,38 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                                 "",
                             )
                         )
-                    Path(sys.argv[-1]).write_text("\\n".join(filtered) + "\\n")
+                    Path(sys.argv[13]).write_text("\\n".join(filtered) + "\\n")
                     raise SystemExit(0)
                 if len(sys.argv) > 2 and sys.argv[1:3] == ["pip", "sync"]:
                     import os
 
+                    from pathlib import Path
+
+                    separate_location = []
+                    if sys.argv[5:6] == ["--target"]:
+                        separate_location = sys.argv[5:7]
+                        if sys.argv[4] not in {{
+                            sys.executable,
+                            str(Path(sys.executable).resolve()),
+                        }} or not Path(sys.argv[6]).is_dir():
+                            print(
+                                f"unexpected fake uv pip sync argv: {{sys.argv[1:]!r}}",
+                                file=sys.stderr,
+                            )
+                            raise SystemExit(97)
                     expected = [
                         "pip",
                         "sync",
                         "--python",
                         sys.argv[4],
+                        *separate_location,
                         "--strict",
                         "--require-hashes",
                         "--only-binary",
                         ":all:",
                         sys.argv[-1],
                     ]
-                    if len(sys.argv) != 10 or sys.argv[1:] != expected:
+                    if len(sys.argv) != 10 + len(separate_location) or sys.argv[1:] != expected:
                         print(
                             f"unexpected fake uv pip sync argv: {{sys.argv[1:]!r}}",
                             file=sys.stderr,
@@ -4166,11 +4306,26 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 if len(sys.argv) > 2 and sys.argv[1:3] == ["pip", "install"]:
                     import os
 
+                    from pathlib import Path
+
+                    separate_location = []
+                    if sys.argv[5:6] == ["--target"]:
+                        separate_location = sys.argv[5:7]
+                        if sys.argv[4] not in {{
+                            sys.executable,
+                            str(Path(sys.executable).resolve()),
+                        }} or not Path(sys.argv[6]).is_dir():
+                            print(
+                                f"unexpected fake uv pip install argv: {{sys.argv[1:]!r}}",
+                                file=sys.stderr,
+                            )
+                            raise SystemExit(97)
                     expected = [
                         "pip",
                         "install",
                         "--python",
                         sys.argv[4],
+                        *separate_location,
                         "--strict",
                         "--no-deps",
                         "--no-index",
@@ -4178,7 +4333,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                         ":all:",
                         sys.argv[-1],
                     ]
-                    if len(sys.argv) != 11 or sys.argv[1:] != expected:
+                    if len(sys.argv) != 11 + len(separate_location) or sys.argv[1:] != expected:
                         print(
                             f"unexpected fake uv pip install argv: {{sys.argv[1:]!r}}",
                             file=sys.stderr,
@@ -4564,6 +4719,51 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     if value.startswith("python:") and "@sha256:" in value
                 )
                 isolated_python = sys.argv[image_index + 1 :]
+                if isolated_python == [
+                    "/opt/fork-ops/uv",
+                    "pip",
+                    "check",
+                    "--python",
+                    "/usr/local/bin/python",
+                ]:
+                    check_flags = {{
+                        "--network=none",
+                        "--read-only",
+                        "--cap-drop=ALL",
+                        "--security-opt=no-new-privileges",
+                        "--env=UV_NO_CONFIG=1",
+                        "--env=UV_PYTHON_DOWNLOADS=never",
+                    }}
+                    mounts = [value for value in sys.argv if value.startswith("--mount=")]
+                    installed_mounts = [
+                        value
+                        for value in mounts
+                        if "dst=/usr/local/lib/python" in value
+                        and value.endswith("/site-packages,readonly")
+                    ]
+                    uv_mounts = [
+                        value
+                        for value in mounts
+                        if value.endswith(",dst=/opt/fork-ops/uv,readonly")
+                    ]
+                    if (
+                        not check_flags.issubset(sys.argv)
+                        or len(mounts) != 2
+                        or len(installed_mounts) != 1
+                        or len(uv_mounts) != 1
+                    ):
+                        print(
+                            "installed dependency check container boundary is incomplete",
+                            file=sys.stderr,
+                        )
+                        raise SystemExit(98)
+                    installed = pathlib.Path(
+                        installed_mounts[0].split("src=", 1)[1].split(",dst=", 1)[0]
+                    )
+                    if not installed.is_dir() or (installed / "pyvenv.cfg").exists():
+                        print("installed location is not a plain directory", file=sys.stderr)
+                        raise SystemExit(98)
+                    raise SystemExit(0)
                 if isolated_python[:1] == ["/opt/fork-ops/uv"]:
                     resolver_flags = {{
                         "--read-only",

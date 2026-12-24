@@ -44,14 +44,20 @@ The modes are:
   the candidate commit, and the immutable verifier revision. This mode never
   executes candidate code.
 - `installed`: exports the locked `fork-ops[mcp]` runtime graph without default
-  development groups or workspace packages, requires hashes while syncing it
-  into a clean environment, and installs the candidate wheel with dependency
-  resolution and source builds disabled. Explicit local-observational
-  validation exercises that environment directly. Hosted validation mounts only the prepared
-  site-packages tree and expected schema into a digest-pinned Python container,
-  where it records the installed distribution graph, checks the installed CLI
-  and packaged schema, and uses an MCP client over stdio to initialize, list
-  tools, call `fork_ops_schema`, and close the server cleanly.
+  development groups or workspace packages, requires hashes while syncing it,
+  and installs the candidate wheel with dependency resolution and source builds
+  disabled. Local-observational validation without release preflight evidence
+  does this in a clean virtual environment and exercises that environment
+  directly. Hosted validation, and any run given release preflight evidence,
+  creates no virtual environment: host uv is pointed only at the trusted
+  interpreter and unpacks the distributions into a separate private
+  directory. That directory is mounted read-only into a digest-pinned Python
+  container. One check also receives the trusted uv executable, read-only, and
+  uses it to check dependency consistency. The other checks receive the
+  expected schema instead: the verifier records the installed distribution
+  graph, checks the installed CLI and packaged schema, and uses an MCP client
+  over stdio to initialize, list tools, call `fork_ops_schema`, and close the
+  server cleanly.
 
 The `build` dependency group contains exact setuptools and wheel inputs. The
 `test` group contains pytest and coverage.py, while `development` contains
@@ -119,8 +125,11 @@ downloaded build evidence against the checked-out commit, exact source
 snapshot, lock, test contract, and wheel and source-distribution hashes before
 executing candidate code.
 
-Pull requests use `pull_request_target`, so GitHub loads the orchestration from
-the base branch. Each required job checks out the exact base SHA as
+Pull requests into `main` use `pull_request_target`, so GitHub loads the
+orchestration from the base branch. The trigger is limited to the `main` base:
+a pull request into any other branch does not start this workflow, and one
+retargeted to `main` starts it only at its next push or reopen. Each
+required job checks out the exact base SHA as
 `trusted-verifier` and the exact pull-request head in a separate `candidate`
 directory. Pinned setup and checkout actions run first; the host invokes only
 `trusted-verifier/scripts/produce_validation_evidence.py` and passes
@@ -143,6 +152,30 @@ distribution step enables only the requested candidate build after its exact
 hashed build requirements pass. Fresh resolution and provider audit remain explicitly
 `--no-sources` because they consume registry-only projections rather than the
 workspace-enabled lock identity.
+
+Under `--execution-boundary container`, no host process runs, or points uv
+at, an interpreter in a tree that already holds candidate-chosen
+distributions. The scope-inventory exports and marker projections name the
+trusted interpreter.
+Hosted installed validation divides its work at the network boundary.
+Fetching the hash-locked runtime wheels needs the network, so that sync stays
+in host uv, which also unpacks the candidate wheel; both only write files into
+the private install directory. Nothing on the host runs a program from that
+directory or names an interpreter inside it; the dependency-consistency check
+and every candidate import run in the network-less container. Host uv still
+parses the candidate wheel and the locked wheels. The hosted source and build
+lanes still give host uv a fresh environment for their locked, hash-required
+dependencies: host uv names that environment's interpreter only for the one
+sync that fills it, while it is still empty, and no host process names or runs
+it afterwards. `uv audit` accepts no interpreter option, so that call names
+none.
+
+The test suite checks this boundary against the real uv executable, with
+deliberately misbehaving wheels. Those tests run only where the trusted
+producer provides that executable: the hosted candidate test container, which
+has no network and receives the exact trusted uv read-only at a fixed path
+outside `PATH`. Elsewhere they skip, and they fail without installing anything
+if a network interface other than loopback is up or its state cannot be read.
 
 Every host-side repository query uses one absolute, hash-stable Git executable
 under a minimal environment. Repository and global configuration cannot enable
@@ -241,8 +274,10 @@ read-only root, bounded CPU, memory, and process counts, all capabilities
 dropped, no-new-privileges, Docker's default private PID namespace with no PID
 namespace override, a numeric non-root user,
 private size-bounded tmpfs paths, and an explicit environment. Installed
-validation mounts only the prepared site-packages tree and expected schema
-read-only. Source validation additionally mounts the verified candidate source
+validation mounts only the prepared site-packages tree read-only, together with
+the expected schema or, for the dependency-consistency check alone, the trusted
+uv executable, both read-only. Source validation additionally mounts the
+verified candidate source
 read-only, mounts pinned Ruff and Pyrefly binaries read-only, and exposes an
 explicit coverage scratch directory. A verifier-authored, read-only standard
 site projection exposes only the locked dependencies and exact candidate source
@@ -251,7 +286,8 @@ to isolated child Python processes. Its verifier-owned bootstrap shadows
 resulting child import origins without installing or executing candidate build
 metadata. The shared container `/tmp` remains `noexec`; only the pytest command
 receives a separate size-bounded, container-private executable temporary path
-for the suite's fake CLI programs. Source lanes use digest-pinned full
+for the suite's fake CLI programs, and the trusted uv executable read-only for
+the suite's real-uv tests. Source lanes use digest-pinned full
 official Python images whose immutable image history includes Git; build and
 installed lanes retain the smaller digest-pinned slim images. Build validation mounts verified source
 and build dependencies read-only, copies source into private container tmpfs,
@@ -267,7 +303,11 @@ symlink-free and runner-owned, then grants that group access without granting
 world access. Read-only source mounts are likewise verified and made
 group-readable and traversable without becoming group-writable. Parent candidate
 Python disables automatic site hooks and omits the current working directory
-from module search. Isolated child Python processes only the verifier-owned
+from module search. The installed dependency-consistency check is the one
+exception: uv starts the image's interpreter with normal site initialization,
+so that result, like every other in-container result, is not independent of
+the installed distributions. It runs under the same container limits.
+Isolated child Python processes only the verifier-owned
 projection, whose harmless `sitecustomize` placeholder prevents candidate or
 dependency hooks from running before it searches locked dependencies and then
 candidate source. Host-side reads of candidate outputs retain no-follow semantics
