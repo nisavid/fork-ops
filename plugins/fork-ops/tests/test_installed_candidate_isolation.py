@@ -1,7 +1,8 @@
 """Check on real uv that host-side installed validation keeps off candidate-written files.
 
-Host uv may fill the private install location once, while it is empty; no host
-process may run a file from it or be given it again.
+Host uv may fill the private install location once, while it is empty. After
+that, host uv may not be given it again, and no host process may run a file
+from it or name an interpreter inside it.
 
 These tests install deliberately misbehaving wheels, so they run only where the
 trusted producer provides a real uv executable inside a container without a

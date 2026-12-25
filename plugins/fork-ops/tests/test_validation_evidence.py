@@ -811,6 +811,174 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "continued line"):
                 write_installed_requirements(locked, wheel, output)
 
+    def test_lock_text_must_hold_plain_sha256_hashes_and_no_control_characters(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        validate_lock_text = namespace["_validate_lock_text"]
+        digest = "1" * 64
+
+        def lock(hash_value: str, marker: str = "sys_platform != 'win32'") -> bytes:
+            return (
+                "version = 1\n\n[[package]]\n"
+                'name = "anyio"\nversion = "4.0.0"\n'
+                'source = { registry = "https://pypi.org/simple" }\n'
+                f'dependencies = [{{ name = "idna", marker = "{marker}" }}]\n'
+                f'sdist = {{ url = "https://example.invalid/a.tar.gz", hash = {hash_value} }}\n'
+                f'wheels = [{{ url = "https://example.invalid/a.whl", hash = "sha256:{digest}" }}]'
+                "\n"
+            ).encode()
+
+        validate_lock_text((REPOSITORY_ROOT / "uv.lock").read_bytes())
+        validate_lock_text(b"version = 1\n")
+        validate_lock_text(lock(f'"sha256:{digest}"'))
+
+        refused_hashes = {
+            "text after the digest": f'"sha256:{digest}\\n--no-binary anyio"',
+            "space after the digest": f'"sha256:{digest} "',
+            "uppercase digest": '"sha256:' + "A" * 64 + '"',
+            "short digest": '"sha256:' + "1" * 63 + '"',
+            "another algorithm": '"md5:' + "1" * 32 + '"',
+            "no algorithm": f'"{digest}"',
+            "not a string": "1",
+            "an array": f'["sha256:{digest}"]',
+        }
+        for label, hash_value in refused_hashes.items():
+            with self.subTest(hash=label), self.assertRaisesRegex(ValueError, "SHA-256"):
+                validate_lock_text(lock(hash_value))
+        for label, marker in {
+            "line feed": "sys_platform != 'a\\nb'",
+            "carriage return": "sys_platform != 'a\\rb'",
+            "form feed": "sys_platform != 'a\\fb'",
+            "next line": "sys_platform != 'a\\u0085b'",
+            "line separator": "sys_platform != 'a\\u2028b'",
+            "paragraph separator": "sys_platform != 'a\\u2029b'",
+            "escape": "sys_platform != 'a\\u001bb'",
+        }.items():
+            with self.subTest(marker=label), self.assertRaisesRegex(ValueError, "control"):
+                validate_lock_text(lock(f'"sha256:{digest}"', marker))
+        with self.assertRaisesRegex(ValueError, "control"):
+            validate_lock_text(b'version = 1\n"a\\nb" = 1\n')
+        with self.assertRaisesRegex(ValueError, "not valid TOML"):
+            validate_lock_text(b"version = \n")
+        with self.assertRaisesRegex(ValueError, "not valid TOML"):
+            validate_lock_text(b"version = 1\n# \xff\n")
+
+    def test_fresh_resolution_refuses_a_resolved_lock_with_unsafe_text(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        fresh_resolution_check = namespace["_fresh_resolution_check"]
+        digest = "1" * 64
+        resolved_locks = {
+            "plain": f'version = 1\nwheels = [{{ hash = "sha256:{digest}" }}]\n',
+            "unsafe": f'version = 1\nwheels = [{{ hash = "sha256:{digest}\\n" }}]\n',
+        }
+
+        for label, resolved_lock in resolved_locks.items():
+            with self.subTest(lock=label), tempfile.TemporaryDirectory() as temp_dir:
+                snapshot = Path(temp_dir)
+                (snapshot / "plugins" / "fork-ops").mkdir(parents=True)
+                (snapshot / "pyproject.toml").write_text("", encoding="utf-8")
+                (snapshot / "plugins" / "fork-ops" / "pyproject.toml").write_text(
+                    "", encoding="utf-8"
+                )
+                (snapshot / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+                def run_command(
+                    check_id: str,
+                    behavior_classes: list[str],
+                    required_ids: list[str],
+                    command: list[str],
+                    *,
+                    resolved_lock: str = resolved_lock,
+                    snapshot: Path = snapshot,
+                    **_: Any,
+                ) -> dict[str, Any]:
+                    (snapshot / "uv.lock").write_text(resolved_lock, encoding="utf-8")
+                    check = namespace["_blocked_check"](
+                        check_id, behavior_classes, required_ids, ""
+                    )
+                    check.update(status="passed", exit_code=0, command=command)
+                    return check
+
+                def closed_project_policy(_repo: Path) -> dict[str, object]:
+                    return {}
+
+                with mock.patch.dict(
+                    fresh_resolution_check.__globals__,
+                    {
+                        "_run_command": run_command,
+                        "_validate_closed_workspace_project": closed_project_policy,
+                    },
+                ):
+                    check = fresh_resolution_check(
+                        snapshot,
+                        sys.executable,
+                        candidate_container=False,
+                    )
+
+                if label == "plain":
+                    self.assertEqual(check["status"], "passed", check["stderr_tail"])
+                    self.assertIn("output_lock_sha256", check["resolver"])
+                else:
+                    self.assertEqual(check["status"], "failed")
+                    self.assertIn("output validation failed", check["stderr_tail"])
+                    self.assertIn("SHA-256", check["stderr_tail"])
+                    self.assertNotIn("output_lock_sha256", check["resolver"])
+
+    def test_locked_exports_refuse_everything_but_hashed_requirements(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+
+        def provenance(path: Path) -> dict[str, Any]:
+            return namespace["_requirements_provenance"](path, "scope")
+
+        readers = {
+            "provenance": provenance,
+            "names": namespace["_normalized_requirement_names"],
+            "versions": namespace["_normalized_requirement_versions"],
+        }
+        first = "anyio==4.0.0 --hash=sha256:" + "1" * 64
+        second = (
+            "colorama==0.4.6 ; sys_platform == 'win32' \\\n"
+            "    --hash=sha256:" + "2" * 64 + " \\\n"
+            "    --hash=sha256:" + "3" * 64
+        )
+        accepted = f"# a comment\n{first}\n\n{second}\n"
+        refused = {
+            "option line": f"{first}\n--no-binary anyio\n",
+            "index option line": f"--index-url https://example.invalid/simple\n{first}\n",
+            "short option line": f"{first}\n-r other.txt\n",
+            "source tree option line": f"{first}\n--editable ./tree\n",
+            "indented option line": f"{first}\n    --no-binary anyio\n",
+            "option after the hashes": f"{first} --no-binary anyio\n",
+            "option on a continued line": f"{first} \\\n--no-binary anyio\n",
+            "continued line without a hash": f"{first} \\\n",
+            "comment ending in a continuation": f"{first}\n# note \\\n--no-binary anyio\n",
+            "trailing comment": f"{first} # note\n",
+            "trailing comment and continuation": f"{first} # note \\\n--no-binary anyio\n",
+            "carriage return": f"{first}\r--no-binary anyio\n",
+            "form feed": f"{first}\n\x0c--no-binary anyio\n",
+            "line separator": f"{first}\n\u2028--no-binary anyio\n",
+            "byte order mark": f"\ufeff{first}\n",
+            "no-break space": f"{first}\n\xa0--no-binary anyio\n",
+            "hash of another kind": "anyio==4.0.0 --hash=md5:" + "1" * 32 + "\n",
+            "hash with text after it": f"{first}x\n",
+            "unhashed requirement": "anyio==4.0.0\n",
+            "direct reference": "anyio @ https://example.invalid/a.whl --hash=sha256:"
+            + "1" * 64
+            + "\n",
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            exported = Path(temp_dir) / "exported.txt"
+            exported.write_text(accepted, encoding="utf-8")
+            self.assertEqual(readers["provenance"](exported)["requirement_count"], 2)
+            self.assertEqual(readers["names"](exported), {"anyio", "colorama"})
+            self.assertEqual(readers["versions"](exported), {"anyio": "4.0.0", "colorama": "0.4.6"})
+            for label, text in refused.items():
+                exported.write_text(text, encoding="utf-8")
+                for reader_name, reader in readers.items():
+                    with self.subTest(text=label, reader=reader_name):
+                        with self.assertRaises(ValueError):
+                            reader(exported)
+
     def test_hosted_locked_workspace_modes_keep_the_closed_source_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             fixture_root = Path(temp_dir)
@@ -3424,6 +3592,58 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     ["evidence_finalization"],
                 )
                 self.assertIn("regular non-symlink", evidence["checks"][0]["stderr_tail"])
+
+    def test_validation_refuses_unsafe_lock_text_before_running_uv(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fixture_root = Path(temp_dir)
+            repo = self._create_fixture_repository(fixture_root)
+            sentinel = fixture_root / "uv-operation"
+            fake_bin = self._create_fake_uv(fixture_root, operation_sentinel=sentinel)
+            (repo / "uv.lock").write_text(
+                "version = 1\n\n[[package]]\n"
+                'name = "anyio"\nversion = "4.0.0"\n'
+                'wheels = [{ url = "https://example.invalid/a.whl", hash = "sha256:'
+                + "1" * 64
+                + '\\n" }]\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "lock"], check=True)
+            env = os.environ.copy()
+            env["PATH"] = os.pathsep.join((str(fake_bin), env["PATH"]))
+            for mode in ("locked-source", "fresh-source", "build", "installed"):
+                with self.subTest(mode=mode):
+                    output_path = fixture_root / f"{mode}.json"
+                    arguments = [
+                        sys.executable,
+                        str(VALIDATION_ENTRYPOINT),
+                        "--mode",
+                        mode,
+                        "--interpreter",
+                        sys.executable,
+                        "--repo",
+                        str(repo),
+                        "--output",
+                        str(output_path),
+                    ]
+                    if mode in {"build", "installed"}:
+                        arguments.extend(["--artifact-dir", str(fixture_root / "candidate")])
+
+                    completed = subprocess.run(
+                        arguments,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                    )
+
+                    self.assertEqual(completed.returncode, 1, completed.stderr)
+                    evidence = json.loads(output_path.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        [check["id"] for check in evidence["checks"]],
+                        ["evidence_finalization"],
+                    )
+                    self.assertIn("SHA-256", evidence["checks"][0]["stderr_tail"])
+                    self.assertFalse(sentinel.exists(), "uv ran on the refused lock")
 
     @unittest.skipIf(os.name == "nt", "This test requires POSIX symlink semantics.")
     def test_validation_refuses_a_symlink_evidence_output_without_overwriting_target(

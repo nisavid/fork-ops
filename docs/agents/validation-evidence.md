@@ -154,6 +154,18 @@ hashed build requirements pass. Fresh resolution and provider audit remain expli
 `--no-sources` because they consume registry-only projections rather than the
 workspace-enabled lock identity.
 
+Before any uv command reads the candidate's `uv.lock`, the verifier checks the
+lock's text. It must be valid TOML in which every hash is a plain SHA-256
+digest and no key or string holds a control character or a line break; any
+other lock fails the run before uv is given the candidate. A freshly resolved
+lock gets the same check before host uv reads it. The verifier also reads
+strictly the hash-locked requirements that the scope inventory, the build
+lane, and the installed lane export from the lock: that text may hold only
+comment lines and exact requirements whose every option is a SHA-256 hash, and
+anything else, such as an option line, fails the check instead of being
+skipped. Both checks serve one purpose: host uv is handed only exact, hashed
+requirements derived from a lock.
+
 Under `--execution-boundary container`, no host process runs, or points uv
 at, an interpreter or environment in a tree that already holds
 candidate-chosen distributions. Every mode works on a verifier-made snapshot
@@ -166,9 +178,10 @@ stays in host uv: one sync, given only the trusted interpreter, fills a new,
 empty private directory with the locked runtime wheels and the candidate
 wheel, which the verifier adds to that sync's requirements pinned by its
 SHA-256. That call only writes files: it is not asked to validate what it
-installed. After it, no host process is given the directory, runs a program
-from it, or names an interpreter inside it; the dependency-consistency check
-and every candidate import run in the network-less container. Host uv still
+installed. After it, host uv is not given the directory again, and no host
+process runs a program from it or names an interpreter inside it. The host
+mounts it read-only into the network-less container, where the
+dependency-consistency check and every candidate import run. Host uv still
 parses the candidate wheel and the locked wheels. The hosted source and build
 lanes still give host uv a fresh virtual environment for their locked,
 hash-required dependencies: host uv names that environment's interpreter only

@@ -2803,6 +2803,8 @@ def _fresh_resolution_check(
             for relative in ("uv.toml", ".uv.toml"):
                 if (snapshot / relative).exists():
                     raise ValueError(f"Fresh resolver created forbidden config {relative}")
+            # Host uv reads the resolved lock next, so it gets the candidate lock's check.
+            _validate_lock_text(_read_bytes(snapshot / "uv.lock"))
             check["resolver"]["output_lock_sha256"] = _sha256(snapshot / "uv.lock")
         except (OSError, ValueError, RuntimeError) as exc:
             check["status"] = "failed"
@@ -2929,26 +2931,89 @@ def _fresh_source_checks(
         return checks, lock_digest, scope_provenance
 
 
-def _requirements_provenance(path: Path, scope: str) -> dict[str, Any]:
+_LOCK_HASH = re.compile(r"sha256:[0-9a-f]{64}")
+_LOCK_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_EXPORT_HASH_OPTION = re.compile(r"--hash=sha256:[0-9a-f]{64}")
+_EXPORT_REQUIREMENT = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)")
+
+
+def _validate_lock_text(lock_bytes: bytes) -> None:
+    """Refuse lock text that could reach host uv as anything but hashed requirements.
+
+    Host uv exports requirements from this lock and reads them again. A lock is
+    accepted only when every hash is a plain SHA-256 digest and no key or string
+    holds a control character or a line break.
+    """
+    try:
+        document = tomllib.loads(lock_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"uv.lock is not valid TOML: {exc}") from exc
+    pending: list[tuple[str, object]] = [("", document)]
+    while pending:
+        key, value = pending.pop()
+        if key == "hash":
+            if not isinstance(value, str) or _LOCK_HASH.fullmatch(value) is None:
+                raise ValueError("uv.lock holds a hash that is not a plain SHA-256 digest")
+        elif isinstance(value, dict):
+            if any(_LOCK_CONTROL_CHARACTER.search(child_key) for child_key in value):
+                raise ValueError("uv.lock holds a control character in a key")
+            pending.extend(value.items())
+        elif isinstance(value, list):
+            pending.extend((key, item) for item in value)
+        elif isinstance(value, str) and _LOCK_CONTROL_CHARACTER.search(value):
+            raise ValueError("uv.lock holds a control character in a string")
+
+
+def _locked_requirements(path: Path, scope: str) -> list[tuple[str, str]]:
+    """Return the name and version of each requirement in exported requirements text.
+
+    uv reads this text again, so the verifier refuses whatever the two could read
+    differently instead of skipping it. The text may hold only printable ASCII in
+    comment lines and in exact, hashed requirements. A requirement may continue
+    only into a SHA-256 hash, and may carry no other option.
+    """
     text = _read_text(path)
-    logical_lines = text.replace("\\\n", " ").splitlines()
-    requirements = [
-        line.strip()
-        for line in logical_lines
-        if line.strip() and not line.lstrip().startswith(("#", "--"))
-    ]
-    unhashed = [line for line in requirements if "--hash=sha256:" not in line]
-    non_registry = [
-        line
-        for line in requirements
-        if re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*==[^\s;\\]+", line) is None
-    ]
+    if re.fullmatch(r"[\x20-\x7e\n]*", text) is None:
+        raise ValueError(f"{scope} export contains characters other than printable ASCII")
+    lines = text.split("\n")
+    requirements: list[tuple[str, str]] = []
+    position = 0
+    while position < len(lines):
+        line = lines[position].strip()
+        position += 1
+        while line.endswith("\\") and not line.startswith("#"):
+            continued = lines[position].strip() if position < len(lines) else ""
+            position += 1
+            if _EXPORT_HASH_OPTION.fullmatch(continued.removesuffix("\\").rstrip()) is None:
+                raise ValueError(
+                    f"{scope} export has a continued line that does not hold a SHA-256 hash"
+                )
+            line = f"{line[:-1].rstrip()} {continued}"
+        if "\\" in line:
+            raise ValueError(f"{scope} export contains a backslash outside a line continuation")
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("-"):
+            raise ValueError(f"{scope} export contains an option line")
+        if "#" in line:
+            raise ValueError(f"{scope} export contains a comment on a requirement line")
+        requirement, *rest = line.split()
+        options = [token for token in rest if token.startswith("-")]
+        if any(_EXPORT_HASH_OPTION.fullmatch(option) is None for option in options):
+            raise ValueError(f"{scope} export contains an option other than a SHA-256 hash")
+        if not options:
+            raise ValueError(f"{scope} export contains requirements without SHA-256 hashes")
+        match = _EXPORT_REQUIREMENT.match(requirement)
+        if match is None or requirement[match.end() :][:1] not in {"", ";"}:
+            raise ValueError(f"{scope} export contains non-registry or non-exact requirements")
+        requirements.append((re.sub(r"[-_.]+", "-", match.group(1)).lower(), match.group(2)))
     if not requirements:
         raise ValueError(f"{scope} export did not contain any requirements")
-    if unhashed:
-        raise ValueError(f"{scope} export contains requirements without SHA-256 hashes")
-    if non_registry:
-        raise ValueError(f"{scope} export contains non-registry or non-exact requirements")
+    return requirements
+
+
+def _requirements_provenance(path: Path, scope: str) -> dict[str, Any]:
+    requirements = _locked_requirements(path, scope)
     return {
         "scope": scope,
         "sha256": _sha256(path),
@@ -2958,41 +3023,14 @@ def _requirements_provenance(path: Path, scope: str) -> dict[str, Any]:
 
 
 def _normalized_requirement_names(path: Path) -> set[str]:
-    logical_lines = _read_text(path).replace("\\\n", " ").splitlines()
-    names: set[str] = set()
-    for line in logical_lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", "--")):
-            continue
-        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:==|@|[<>=!~;])", stripped)
-        if match is None:
-            raise ValueError(f"Unable to identify exported requirement: {stripped}")
-        names.add(re.sub(r"[-_.]+", "-", match.group(1)).lower())
-    if not names:
-        raise ValueError("Locked export did not contain any package names")
-    return names
+    return {package for package, _ in _locked_requirements(path, "Locked")}
 
 
 def _normalized_requirement_versions(path: Path) -> dict[str, str]:
-    logical_lines = _read_text(path).replace("\\\n", " ").splitlines()
     versions: dict[str, str] = {}
-    for line in logical_lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", "--")):
-            continue
-        match = re.match(
-            r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)",
-            stripped,
-        )
-        if match is None:
-            raise ValueError(f"Unable to identify exact locked version: {stripped}")
-        package = re.sub(r"[-_.]+", "-", match.group(1)).lower()
-        version = match.group(2)
-        if package in versions and versions[package] != version:
+    for package, version in _locked_requirements(path, "Locked"):
+        if versions.setdefault(package, version) != version:
             raise ValueError(f"Conflicting locked versions for {package}")
-        versions[package] = version
-    if not versions:
-        raise ValueError("Locked export did not contain any exact package versions")
     return versions
 
 
@@ -3696,9 +3734,9 @@ def _installed_checks_in_environment(
         # is pointed only at the trusted interpreter and fills a new, empty private
         # directory in one call. That call omits `--strict`, which would make uv read
         # the filled directory back as an environment; the container's dependency
-        # check covers it. Afterwards no host process is given the directory, runs a
-        # program from it, or names an interpreter inside it; its files load only
-        # inside the container.
+        # check covers it. Afterwards host uv is not given the directory again, and
+        # no host process runs a program from it or names an interpreter inside it.
+        # The host mounts it read-only into the container, where its files load.
         site_packages = environment
         sync_location = ["--python", interpreter, "--target", str(site_packages)]
         checks = [_private_install_location_check(site_packages)]
@@ -4152,8 +4190,6 @@ def _write_installed_requirements(
         raise ValueError("Runtime export already names the candidate distribution")
     wheel_sha256 = _sha256(wheel)
     locked = _read_text(runtime_requirements)
-    if locked.rstrip().endswith("\\"):
-        raise ValueError("Runtime export ends inside a continued line")
     separator = "" if locked.endswith("\n") else "\n"
     output.write_text(
         f"{locked}{separator}fork-ops @ {wheel.resolve().as_uri()} --hash=sha256:{wheel_sha256}\n",
@@ -5330,6 +5366,9 @@ def main(argv: list[str] | None = None) -> int:
             excluded_paths.append(args.release_preflight_evidence.resolve())
         lock_bytes = _read_bytes(candidate_repo / "uv.lock")
         identity["lock_sha256"] = hashlib.sha256(lock_bytes).hexdigest()
+        # Every mode that runs uv on the candidate hands it this lock, so the
+        # lock's text is checked before any of them starts.
+        _validate_lock_text(lock_bytes)
         execution_repo, identity["source_snapshot_sha256"] = resources.enter_context(
             _verified_execution_snapshot(
                 repo,
