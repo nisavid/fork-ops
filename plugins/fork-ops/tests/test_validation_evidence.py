@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import itertools
 import json
 import os
 import re
@@ -418,6 +419,11 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             source_evidence = json.loads(source_output.read_text(encoding="utf-8"))
             self.assertEqual(source_evidence["execution_boundary"], "container")
             self.assertEqual(source_evidence["checks"][0]["id"], "candidate_isolation")
+            source_sync = next(
+                command
+                for command in source_evidence["checks"][0]["commands"]
+                if command[1:3] == ["pip", "sync"]
+            )
             source_image = {
                 "3.11": "python:3.11@sha256:"
                 "d0199e2a90bf7a206a485b115323a75bc946f30b463d704c5435a454aca084dd",
@@ -499,6 +505,23 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             self.assertTrue(build_workspace_mount.endswith(",readonly"))
             self.assertIn("shutil.copytree", build_check["command"][-1])
             self.assertIn("/tmp/candidate", build_check["command"][-1])
+            build_sync = next(
+                command
+                for check in build_evidence["checks"]
+                if check["id"] == "build_isolation"
+                for command in check["commands"]
+                if command[1:3] == ["pip", "sync"]
+            )
+            # The source and build syncs share one form. It omits `--strict`, so host
+            # uv is not asked to read the filled environment back.
+            for sync, requirements in (
+                (source_sync, "source-requirements.txt"),
+                (build_sync, "build-requirements.txt"),
+            ):
+                self.assertEqual(sync[:4], ["uv", "pip", "sync", "--python"])
+                self.assertEqual(Path(sync[4]).parts[-3:], ("environment", "bin", "python"))
+                self.assertEqual(sync[5:-1], ["--require-hashes", "--only-binary", ":all:"])
+                self.assertEqual(Path(sync[-1]).name, requirements)
 
             installed_output = fixture_root / "installed.json"
             installed = subprocess.run(
@@ -531,6 +554,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     "pytest",
                     "pyrefly_strict",
                     "schema_parity",
+                    "installed_dependency_check",
                     "container_python_identity",
                     "installed_graph",
                     "installed_cli",
@@ -540,6 +564,57 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             ]
             candidate_commands.append(build_check["command"])
             self.assertTrue(candidate_commands)
+            installed_commands = {
+                check["id"]: check["command"] for check in installed_evidence["checks"]
+            }
+            # The hosted lane makes no virtual environment: host uv names only the
+            # trusted interpreter and fills a separate private directory in one call.
+            self.assertEqual(installed_commands["clean_environment"], [])
+            self.assertEqual(installed_commands["install_wheel"], [])
+            install_wheel = next(
+                check for check in installed_evidence["checks"] if check["id"] == "install_wheel"
+            )
+            self.assertEqual(install_wheel["status"], "passed")
+            self.assertEqual(install_wheel["installed_by"], "sync_runtime_dependencies")
+            self.assertEqual(
+                install_wheel["wheel_sha256"],
+                hashlib.sha256(next(artifact_dir.glob("*.whl")).read_bytes()).hexdigest(),
+            )
+            trusted_interpreters = {sys.executable, str(Path(sys.executable).resolve())}
+            host_installed_commands = [
+                command for command in installed_commands.values() if command[:1] == ["uv"]
+            ]
+            self.assertEqual(
+                [command[1:3] for command in host_installed_commands],
+                [["export", "--locked"], ["pip", "sync"]],
+            )
+            for command in host_installed_commands:
+                self.assertEqual(command.count("--python"), 1)
+                self.assertIn(command[command.index("--python") + 1], trusted_interpreters)
+            sync_command = host_installed_commands[1]
+            install_location = sync_command[sync_command.index("--target") + 1]
+            dependency_check_command = installed_commands["installed_dependency_check"]
+            self.assertEqual(
+                dependency_check_command[-5:],
+                ["/opt/fork-ops/uv", "pip", "check", "--python", "/usr/local/bin/python"],
+            )
+            self.assertIn(
+                "--mount=type=bind,"
+                f"src={install_location},"
+                f"dst=/usr/local/lib/python{source_python_minor}/site-packages,readonly",
+                dependency_check_command,
+            )
+            for check_id in (
+                "installed_graph",
+                "installed_cli",
+                "installed_schema",
+                "mcp_protocol",
+            ):
+                self.assertIn(
+                    "--mount=type=bind,"
+                    f"src={install_location},dst=/opt/fork-ops/site-packages,readonly",
+                    installed_commands[check_id],
+                )
             for command in candidate_commands:
                 self.assertEqual(command[0:2], ["docker", "run"])
                 self.assertIn("--network=none", command)
@@ -641,6 +716,17 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777",
                 pytest_command,
             )
+            # Only the candidate test suite receives the trusted uv, read-only and off
+            # PATH, for its checks against the real installer.
+            self.assertIn("--env=FORK_OPS_VALIDATION_REAL_UV=/opt/fork-ops/uv", pytest_command)
+            self.assertEqual(
+                [
+                    argument.endswith(",dst=/opt/fork-ops/uv,readonly")
+                    for argument in pytest_command
+                    if "dst=/opt/fork-ops/uv" in argument
+                ],
+                [True],
+            )
             for check_id, command in source_container_commands.items():
                 if check_id == "pytest":
                     continue
@@ -649,6 +735,970 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     command,
                 )
                 self.assertNotIn("--env=TMPDIR=/test-tmp", command)
+                self.assertFalse(any("/opt/fork-ops/uv" in argument for argument in command))
+
+    def test_hosted_dependency_check_is_blocked_without_a_pinned_image(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        installed_checks = namespace["_installed_checks_in_environment"]
+        commands: list[list[str]] = []
+
+        def run_command(
+            check_id: str,
+            behavior_classes: list[str],
+            required_ids: list[str],
+            command: list[str],
+            **_: object,
+        ) -> dict[str, Any]:
+            commands.append(command)
+            check = namespace["_blocked_check"](check_id, behavior_classes, required_ids, "")
+            check.update(status="passed", exit_code=0, command=command)
+            return check
+
+        def requirements_provenance(_path: Path, scope: str) -> dict[str, Any]:
+            return {
+                "scope": scope,
+                "sha256": "",
+                "requirement_count": 0,
+                "hash_policy": "required",
+            }
+
+        def write_installed_requirements(*_: Path) -> str:
+            return "0" * 64
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            (artifacts / "fork_ops-0.1.0-py3-none-any.whl").write_bytes(b"")
+            schema = root / "plugins" / "fork-ops" / "schema" / "fork-ops.schema.json"
+            schema.parent.mkdir(parents=True)
+            schema.write_text("{}\n", encoding="utf-8")
+            with mock.patch.dict(
+                installed_checks.__globals__,
+                {
+                    "_run_command": run_command,
+                    "_requirements_provenance": requirements_provenance,
+                    "_write_installed_requirements": write_installed_requirements,
+                    "PYTHON_CONTAINER_IMAGES": {},
+                },
+            ):
+                checks, _ = installed_checks(
+                    root,
+                    sys.executable,
+                    artifacts,
+                    root / "environment",
+                    {},
+                    release_container=True,
+                )
+
+        by_id = {check["id"]: check for check in checks}
+        self.assertEqual(by_id["install_wheel"]["status"], "passed")
+        dependency_check = by_id["installed_dependency_check"]
+        self.assertEqual(dependency_check["status"], "failed")
+        self.assertEqual(dependency_check["command"], [])
+        self.assertIn("No digest-pinned Linux container", dependency_check["stderr_tail"])
+        self.assertEqual(
+            [command[1:3] for command in commands],
+            [["export", "--locked"], ["pip", "sync"]],
+        )
+
+    def test_hosted_sync_requirements_pin_the_candidate_wheel(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        write_installed_requirements = namespace["_write_installed_requirements"]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            locked = root / "runtime-requirements.txt"
+            locked_line = "anyio==4.0.0 --hash=sha256:" + "1" * 64
+            locked.write_text(locked_line, encoding="utf-8")
+            wheel = root / "fork_ops-0.1.0+${HOME} #x;y-py3-none-any.whl"
+            wheel.write_bytes(b"candidate wheel")
+            output = root / "installed-requirements.txt"
+
+            wheel_sha256 = write_installed_requirements(locked, wheel, output)
+
+            self.assertEqual(wheel_sha256, hashlib.sha256(b"candidate wheel").hexdigest())
+            self.assertEqual(
+                output.read_text(encoding="utf-8").splitlines(),
+                [
+                    locked_line,
+                    f"fork-ops @ {root.resolve().as_uri()}/"
+                    "fork_ops-0.1.0%2B%24%7BHOME%7D%20%23x%3By-py3-none-any.whl"
+                    f" --hash=sha256:{wheel_sha256}",
+                ],
+            )
+            locked.write_text("Fork_Ops==9.9 --hash=sha256:" + "2" * 64 + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "already names the candidate"):
+                write_installed_requirements(locked, wheel, output)
+            locked.write_text(locked_line + " \\\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "continued line"):
+                write_installed_requirements(locked, wheel, output)
+
+    def test_lock_text_must_hold_plain_sha256_hashes_and_no_control_characters(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        validate_lock_text = namespace["_validate_lock_text"]
+        digest = "1" * 64
+
+        def lock(hash_value: str, marker: str = "sys_platform != 'win32'") -> bytes:
+            return (
+                "version = 1\n\n[[package]]\n"
+                'name = "anyio"\nversion = "4.0.0"\n'
+                'source = { registry = "https://pypi.org/simple" }\n'
+                f'dependencies = [{{ name = "idna", marker = "{marker}" }}]\n'
+                'sdist = { url = "https://files.pythonhosted.org/packages/aa/anyio-4.0.0.tar.gz", '
+                f"hash = {hash_value} }}\n"
+                'wheels = [{ url = "https://files.pythonhosted.org/packages/bb/anyio-4.0.0-py3-none-any.whl"'
+                ", "
+                f'hash = "sha256:{digest}" }}]\n'
+            ).encode()
+
+        validate_lock_text((REPOSITORY_ROOT / "uv.lock").read_bytes())
+        validate_lock_text(b"version = 1\n")
+        validate_lock_text(lock(f'"sha256:{digest}"'))
+
+        refused_hashes = {
+            "text after the digest": f'"sha256:{digest}\\n--no-binary anyio"',
+            "space after the digest": f'"sha256:{digest} "',
+            "uppercase digest": '"sha256:' + "A" * 64 + '"',
+            "short digest": '"sha256:' + "1" * 63 + '"',
+            "another algorithm": '"md5:' + "1" * 32 + '"',
+            "no algorithm": f'"{digest}"',
+            "not a string": "1",
+            "an array": f'["sha256:{digest}"]',
+        }
+        for label, hash_value in refused_hashes.items():
+            with self.subTest(hash=label), self.assertRaisesRegex(ValueError, "SHA-256"):
+                validate_lock_text(lock(hash_value))
+        for label, marker in {
+            "line feed": "sys_platform != 'a\\nb'",
+            "carriage return": "sys_platform != 'a\\rb'",
+            "form feed": "sys_platform != 'a\\fb'",
+            "next line": "sys_platform != 'a\\u0085b'",
+            "line separator": "sys_platform != 'a\\u2028b'",
+            "paragraph separator": "sys_platform != 'a\\u2029b'",
+            "escape": "sys_platform != 'a\\u001bb'",
+        }.items():
+            with self.subTest(marker=label), self.assertRaisesRegex(ValueError, "control"):
+                validate_lock_text(lock(f'"sha256:{digest}"', marker))
+        with self.assertRaisesRegex(ValueError, "control"):
+            validate_lock_text(b'version = 1\n"a\\nb" = 1\n')
+        with self.assertRaisesRegex(ValueError, "not valid TOML"):
+            validate_lock_text(b"version = \n")
+        with self.assertRaisesRegex(ValueError, "not valid TOML"):
+            validate_lock_text(b"version = 1\n# \xff\n")
+
+    @staticmethod
+    def _closed_lock_text() -> str:
+        files = "https://files.pythonhosted.org/packages"
+        stamp = 'size = 1, upload-time = "2026-01-01T00:00:00Z"'
+        sdist = f'url = "{files}/aa/anyio-4.0.0.tar.gz", hash = "sha256:{"1" * 64}", {stamp}'
+        wheel = f'url = "{files}/bb/anyio-4.0.0-py3-none-any.whl", hash = "sha256:{"2" * 64}"'
+        wheel = f"{wheel}, {stamp}"
+        root_requirement = '{ name = "fork-ops", extras = ["mcp"], editable = "plugins/fork-ops" }'
+        return textwrap.dedent(
+            f"""\
+            version = 1
+            revision = 3
+            requires-python = ">=3.11"
+            resolution-markers = [
+                "python_full_version >= '3.12'",
+                "python_full_version < '3.12'",
+            ]
+
+            [manifest]
+            members = [
+                "fork-ops",
+                "fork-ops-workspace",
+            ]
+
+            [[package]]
+            name = "anyio"
+            version = "4.0.0"
+            source = {{ registry = "https://pypi.org/simple" }}
+            dependencies = [
+                {{ name = "idna", marker = "sys_platform != 'win32'" }},
+            ]
+            sdist = {{ {sdist} }}
+            wheels = [
+                {{ {wheel} }},
+            ]
+
+            [[package]]
+            name = "idna"
+            version = "3.0"
+            source = {{ registry = "https://pypi.org/simple" }}
+            wheels = [
+                {{ url = "{files}/cc/idna-3.0-py3-none-any.whl", hash = "sha256:{"3" * 64}" }},
+            ]
+
+            [[package]]
+            name = "fork-ops"
+            version = "0.1.0"
+            source = {{ editable = "plugins/fork-ops" }}
+            dependencies = [
+                {{ name = "anyio" }},
+            ]
+
+            [package.optional-dependencies]
+            mcp = [
+                {{ name = "idna" }},
+            ]
+
+            [package.dev-dependencies]
+            test = [
+                {{ name = "idna" }},
+            ]
+
+            [package.metadata]
+            requires-dist = [
+                {{ name = "anyio", specifier = ">=4" }},
+                {{ name = "idna", marker = "extra == 'mcp'", specifier = ">=3" }},
+            ]
+            provides-extras = ["mcp"]
+
+            [package.metadata.requires-dev]
+            test = [{{ name = "idna", specifier = ">=3" }}]
+
+            [[package]]
+            name = "fork-ops-workspace"
+            version = "0.1.0"
+            source = {{ virtual = "." }}
+            default-groups = ["test"]
+            dependencies = [
+                {{ name = "fork-ops", extra = ["mcp"] }},
+            ]
+
+            [package.metadata]
+            requires-dist = [{root_requirement}]
+            """
+        )
+
+    def test_lock_text_names_only_the_registry_and_the_workspace(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        validate_lock_text = namespace["_validate_lock_text"]
+        base = self._closed_lock_text()
+        files = "https://files.pythonhosted.org/packages"
+        registry = '{ registry = "https://pypi.org/simple" }'
+        anyio_source = f'name = "anyio"\nversion = "4.0.0"\nsource = {registry}\n'
+        wheel_url = f'url = "{files}/bb/anyio-4.0.0-py3-none-any.whl"'
+        sdist_url = f'url = "{files}/aa/anyio-4.0.0.tar.gz"'
+        stamp = 'size = 1, upload-time = "2026-01-01T00:00:00Z"'
+        wheel_line = f'    {{ {wheel_url}, hash = "sha256:{"2" * 64}", {stamp} }},\n'
+        sdist_line = f'sdist = {{ {sdist_url}, hash = "sha256:{"1" * 64}", {stamp} }}\n'
+        edge = '    { name = "anyio" },\n'
+        requirement = '    { name = "anyio", specifier = ">=4" },\n'
+        root_requirement = '{ name = "fork-ops", extras = ["mcp"], editable = "plugins/fork-ops" }'
+        manifest = '[manifest]\nmembers = [\n    "fork-ops",\n    "fork-ops-workspace",\n]\n'
+        fresh = base.replace(root_requirement, '{ name = "fork-ops", extras = ["mcp"] }')
+        forked = base.replace(
+            edge,
+            f'    {{ name = "anyio", version = "4.0.0", source = {registry}, '
+            "marker = \"python_full_version < '3.12'\" },\n",
+        ).replace(
+            anyio_source,
+            anyio_source + "resolution-markers = [\n    \"python_full_version < '3.12'\",\n]\n",
+        )
+
+        validate_lock_text((REPOSITORY_ROOT / "uv.lock").read_bytes())
+        validate_lock_text(base.encode())
+        validate_lock_text(base.encode(), source_policy="closed-workspace")
+        validate_lock_text(forked.encode())
+        validate_lock_text(fresh.encode(), source_policy="registry-only")
+        with self.assertRaisesRegex(ValueError, "location"):
+            validate_lock_text(base.encode(), source_policy="registry-only")
+        with self.assertRaisesRegex(ValueError, "location"):
+            validate_lock_text(
+                (REPOSITORY_ROOT / "uv.lock").read_bytes(), source_policy="registry-only"
+            )
+        with self.assertRaisesRegex(ValueError, "source policy"):
+            validate_lock_text(base.encode(), source_policy="other")
+
+        def source(value: str) -> tuple[str, str]:
+            return (anyio_source, f'name = "anyio"\nversion = "4.0.0"\nsource = {value}\n')
+
+        refused: dict[str, tuple[str, tuple[str, str]]] = {
+            # Package sources.
+            "another registry": (
+                "source",
+                source('{ registry = "https://example.invalid/simple" }'),
+            ),
+            "registry with a trailing slash": (
+                "source",
+                source('{ registry = "https://pypi.org/simple/" }'),
+            ),
+            "registry over http": ("source", source('{ registry = "http://pypi.org/simple" }')),
+            "registry with user info": (
+                "source",
+                source('{ registry = "https://x@pypi.org/simple" }'),
+            ),
+            "registry in other letter case": (
+                "source",
+                source('{ registry = "HTTPS://PYPI.ORG/simple" }'),
+            ),
+            "registry as a folder": ("source", source('{ registry = "local-index" }')),
+            "registry and a second key": (
+                "source",
+                source('{ registry = "https://pypi.org/simple", subdirectory = "tree" }'),
+            ),
+            "directory source": ("source", source('{ directory = "tree" }')),
+            "editable source": ("source", source('{ editable = "tree" }')),
+            "virtual source": ("source", source('{ virtual = "tree" }')),
+            "path source": ("source", source('{ path = "dists/anyio-4.0.0-py3-none-any.whl" }')),
+            "file URL source": (
+                "source",
+                source('{ url = "file:///tmp/anyio-4.0.0-py3-none-any.whl" }'),
+            ),
+            "https URL source": (
+                "source",
+                source('{ url = "https://example.invalid/anyio-4.0.0-py3-none-any.whl" }'),
+            ),
+            "git source": ("source", source('{ git = "https://example.invalid/anyio.git#0123" }')),
+            "source that is not a table": ("source", source('"https://pypi.org/simple"')),
+            "no source": ("source", (anyio_source, 'name = "anyio"\nversion = "4.0.0"\n')),
+            "member from the registry": (
+                "source",
+                ('source = { editable = "plugins/fork-ops" }', f"source = {registry}"),
+            ),
+            "member in another tree": (
+                "source",
+                ('source = { editable = "plugins/fork-ops" }', 'source = { editable = "tree" }'),
+            ),
+            "member as a directory": (
+                "source",
+                (
+                    'source = { editable = "plugins/fork-ops" }',
+                    'source = { directory = "plugins/fork-ops" }',
+                ),
+            ),
+            "member with a second key": (
+                "source",
+                (
+                    'source = { editable = "plugins/fork-ops" }',
+                    'source = { editable = "plugins/fork-ops", subdirectory = "tree" }',
+                ),
+            ),
+            "root in another tree": (
+                "source",
+                ('source = { virtual = "." }', 'source = { virtual = "tree" }'),
+            ),
+            "root as editable": (
+                "source",
+                ('source = { virtual = "." }', 'source = { editable = "." }'),
+            ),
+            "registry package with the member's source": (
+                "source",
+                source('{ editable = "plugins/fork-ops" }'),
+            ),
+            "second member entry": (
+                "more than once",
+                (
+                    '[[package]]\nname = "fork-ops-workspace"',
+                    '[[package]]\nname = "fork-ops"\nversion = "9"\n'
+                    'source = { editable = "plugins/fork-ops" }\n\n'
+                    '[[package]]\nname = "fork-ops-workspace"',
+                ),
+            ),
+            # Wheel and source distribution entries.
+            "wheel on another host": (
+                "file",
+                (wheel_url, 'url = "https://example.invalid/anyio-4.0.0-py3-none-any.whl"'),
+            ),
+            "wheel over http": ("file", (wheel_url, wheel_url.replace("https://", "http://"))),
+            "wheel with user info": (
+                "file",
+                (wheel_url, wheel_url.replace("https://", "https://x@")),
+            ),
+            "wheel on a look-alike host": (
+                "file",
+                (
+                    wheel_url,
+                    wheel_url.replace("pythonhosted.org", "pythonhosted.org.example.invalid"),
+                ),
+            ),
+            "wheel outside the packages folder": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/", "/other/")),
+            ),
+            "wheel with a query": ("file", (wheel_url, wheel_url[:-1] + '?x=1"')),
+            "wheel with a parent segment": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/bb/../cc/")),
+            ),
+            "wheel that leaves the packages folder": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/../other/")),
+            ),
+            "wheel with a current-folder segment": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/./bb/")),
+            ),
+            "wheel with an empty segment": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/bb//")),
+            ),
+            "wheel with an empty first segment": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages//bb/")),
+            ),
+            "wheel that ends in a parent segment": (
+                "file",
+                (wheel_url, f'url = "{files}/bb/.."'),
+            ),
+            "wheel that ends in a slash": ("file", (wheel_url, wheel_url[:-1] + '/"')),
+            "wheel with an encoded parent segment": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/%2e%2e/other/")),
+            ),
+            "wheel with an encoded separator": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/bb/..%2f")),
+            ),
+            "wheel with an encoded character": (
+                "file",
+                (wheel_url, wheel_url.replace("anyio-4.0.0", "anyio%2D4.0.0")),
+            ),
+            "wheel file URL": (
+                "file",
+                (wheel_url, 'url = "file:///tmp/anyio-4.0.0-py3-none-any.whl"'),
+            ),
+            "wheel path": ("key", (wheel_url, 'path = "dists/anyio-4.0.0-py3-none-any.whl"')),
+            "wheel filename": ("key", (wheel_url, 'filename = "anyio-4.0.0-py3-none-any.whl"')),
+            "wheel with url and path": ("key", (wheel_url, wheel_url + ', path = "dists/a.whl"')),
+            "wheel without a url": ("file", (wheel_url + ", ", "")),
+            "wheel without a hash": ("hash", (f', hash = "sha256:{"2" * 64}"', "")),
+            "wheel that is not a table": (
+                "file",
+                (wheel_line, f'    "{files}/bb/anyio-4.0.0-py3-none-any.whl",\n'),
+            ),
+            "sdist on another host": (
+                "file",
+                (sdist_url, 'url = "https://example.invalid/anyio-4.0.0.tar.gz"'),
+            ),
+            "sdist with a parent segment": (
+                "file",
+                (sdist_url, sdist_url.replace("/packages/aa/", "/packages/../aa/")),
+            ),
+            "sdist with an encoded character": (
+                "file",
+                (sdist_url, sdist_url.replace("/packages/aa/", "/packages/%61a/")),
+            ),
+            "sdist path": ("key", (sdist_url, 'path = "dists/anyio-4.0.0.tar.gz"')),
+            "sdist without a url": ("file", (sdist_url + ", ", "")),
+            "sdist without a hash": ("hash", (f', hash = "sha256:{"1" * 64}"', "")),
+            "registry package without files": (
+                "hash",
+                (sdist_line + "wheels = [\n" + wheel_line + "]\n", ""),
+            ),
+            "registry package without a version": (
+                "version",
+                ('name = "anyio"\nversion = "4.0.0"\n', 'name = "anyio"\n'),
+            ),
+            "version with an option": (
+                "version",
+                ('version = "4.0.0"', 'version = "4.0.0 --no-binary anyio"'),
+            ),
+            "version without a leading digit": ("version", ('version = "4.0.0"', 'version = "x"')),
+            "name with an option": (
+                "name",
+                ('name = "idna"\nversion', 'name = "idna --no-binary x"\nversion'),
+            ),
+            "files on a workspace package": (
+                "key",
+                ('source = { virtual = "." }\n', 'source = { virtual = "." }\n' + sdist_line),
+            ),
+            # Dependency entries.
+            "dependency from a directory": (
+                "source",
+                (edge, '    { name = "anyio", source = { directory = "tree" } },\n'),
+            ),
+            "dependency from an editable tree": (
+                "source",
+                (edge, '    { name = "anyio", source = { editable = "tree" } },\n'),
+            ),
+            "dependency from a URL": (
+                "source",
+                (edge, '    { name = "anyio", source = { url = "file:///tmp/a.whl" } },\n'),
+            ),
+            "dependency from another registry": (
+                "source",
+                (
+                    edge,
+                    '    { name = "anyio", source = { registry = "https://example.invalid/" } },\n',
+                ),
+            ),
+            "dependency on the member from a tree": (
+                "source",
+                (
+                    '{ name = "fork-ops", extra = ["mcp"] }',
+                    '{ name = "fork-ops", extra = ["mcp"], '
+                    'source = { editable = "plugins/fork-ops" } }',
+                ),
+            ),
+            "dependency with a path key": (
+                "key",
+                (edge, '    { name = "anyio", path = "tree" },\n'),
+            ),
+            "dependency with a url key": (
+                "key",
+                (edge, '    { name = "anyio", url = "file:///tmp/a.whl" },\n'),
+            ),
+            "group dependency from a directory": (
+                "source",
+                (
+                    'test = [\n    { name = "idna" },\n]',
+                    'test = [\n    { name = "idna", source = { directory = "tree" } },\n]',
+                ),
+            ),
+            "extra dependency from a directory": (
+                "source",
+                (
+                    'mcp = [\n    { name = "idna" },\n]',
+                    'mcp = [\n    { name = "idna", source = { directory = "tree" } },\n]',
+                ),
+            ),
+            "dependency that is not a table": (
+                "dependency",
+                (edge, '    "anyio @ file:///tmp/a.whl",\n'),
+            ),
+            # Metadata.
+            **{
+                f"member requirement with {key}": (
+                    "location",
+                    (
+                        requirement,
+                        f'    {{ name = "anyio", specifier = ">=4", {key} = "{value}" }},\n',
+                    ),
+                )
+                for key, value in {
+                    "editable": "tree",
+                    "directory": "tree",
+                    "path": "dists/anyio-4.0.0-py3-none-any.whl",
+                    "virtual": "tree",
+                    "url": "file:///tmp/anyio-4.0.0-py3-none-any.whl",
+                    "git": "https://example.invalid/anyio.git",
+                    "index": "https://example.invalid/simple",
+                    "subdirectory": "tree",
+                }.items()
+            },
+            "member requirement on itself from its folder": (
+                "location",
+                (requirement, '    { name = "fork-ops", editable = "plugins/fork-ops" },\n'),
+            ),
+            "group requirement with a directory": (
+                "location",
+                (
+                    'test = [{ name = "idna", specifier = ">=3" }]',
+                    'test = [{ name = "idna", directory = "tree" }]',
+                ),
+            ),
+            "root requirement in another tree": (
+                "location",
+                (root_requirement, '{ name = "fork-ops", extras = ["mcp"], editable = "tree" }'),
+            ),
+            "root requirement as a directory": (
+                "location",
+                (
+                    root_requirement,
+                    '{ name = "fork-ops", extras = ["mcp"], directory = "plugins/fork-ops" }',
+                ),
+            ),
+            "root requirement with a second location": (
+                "location",
+                (
+                    root_requirement,
+                    '{ name = "fork-ops", extras = ["mcp"], editable = "plugins/fork-ops", '
+                    'url = "file:///tmp/t" }',
+                ),
+            ),
+            "root requirement on another package from the member's folder": (
+                "location",
+                (root_requirement, '{ name = "anyio", editable = "plugins/fork-ops" }'),
+            ),
+            "requirement that is not a table": (
+                "requirement",
+                (requirement, '    "anyio @ file:///tmp/a.whl",\n'),
+            ),
+            "metadata on a registry package": (
+                "key",
+                (
+                    '[[package]]\nname = "fork-ops"\n',
+                    '[package.metadata]\nrequires-dist = [{ name = "x", directory = "tree" }]\n\n'
+                    '[[package]]\nname = "fork-ops"\n',
+                ),
+            ),
+            "unknown metadata key": (
+                "key",
+                ('provides-extras = ["mcp"]', 'find-links = ["dists"]'),
+            ),
+            # The manifest and everything else.
+            **{
+                f"manifest {key}": (
+                    "key",
+                    (manifest, manifest + f'{key} = [{{ name = "x", directory = "tree" }}]\n'),
+                )
+                for key in (
+                    "requirements",
+                    "constraints",
+                    "overrides",
+                    "build-constraints",
+                    "excludes",
+                )
+            },
+            "manifest dependency groups": (
+                "key",
+                (
+                    manifest,
+                    manifest
+                    + '\n[manifest.dependency-groups]\nx = [{ name = "x", directory = "tree" }]\n',
+                ),
+            ),
+            "manifest dependency metadata": (
+                "key",
+                (
+                    manifest,
+                    manifest
+                    + '\n[[manifest.dependency-metadata]]\nname = "anyio"\nrequires-dist = ["x @ file:///t"]\n',
+                ),
+            ),
+            "manifest with a third member": (
+                "member",
+                ('    "fork-ops-workspace",\n]', '    "fork-ops-workspace",\n    "other",\n]'),
+            ),
+            "manifest member that is a list": (
+                "member",
+                ('    "fork-ops-workspace",\n]', '    "fork-ops-workspace",\n    ["fork-ops"],\n]'),
+            ),
+            "manifest member that is a table": (
+                "member",
+                (
+                    '    "fork-ops-workspace",\n]',
+                    '    "fork-ops-workspace",\n    { name = "fork-ops" },\n]',
+                ),
+            ),
+            "manifest member that is a number": (
+                "member",
+                ('    "fork-ops-workspace",\n]', '    "fork-ops-workspace",\n    1,\n]'),
+            ),
+            "options table": (
+                "key",
+                (manifest, '[options]\nexclude-newer = "2020-01-01T00:00:00Z"\n\n' + manifest),
+            ),
+            "unknown top-level key": (
+                "key",
+                ("revision = 3\n", 'revision = 3\nfind-links = ["dists"]\n'),
+            ),
+            "unknown top-level table": (
+                "key",
+                (manifest, '[[index]]\nurl = "https://example.invalid/simple"\n\n' + manifest),
+            ),
+            "conflicts": (
+                "key",
+                (
+                    "revision = 3\n",
+                    'revision = 3\nconflicts = [[{ package = "fork-ops", extra = "mcp" }]]\n',
+                ),
+            ),
+            "unknown package key": ("key", (anyio_source, anyio_source + 'path = "tree"\n')),
+            # Marker text reaches exported requirement lines as it is.
+            "marker with an option": (
+                "marker",
+                ("sys_platform != 'win32'", "sys_platform != 'a --no-binary :all: b'"),
+            ),
+            "marker with a number sign": (
+                "marker",
+                ("sys_platform != 'win32'", "sys_platform != 'a #b'"),
+            ),
+            "marker with a backslash": (
+                "marker",
+                ("sys_platform != 'win32'", "sys_platform != 'a\\\\\\\\'"),
+            ),
+            "marker with a double-quoted value": (
+                "marker",
+                ("sys_platform != 'win32'", 'sys_platform != \\"a\'b\\"'),
+            ),
+            "marker with a space in a value": (
+                "marker",
+                ("sys_platform != 'win32'", "sys_platform != 'a b'"),
+            ),
+            "resolution marker with an option": (
+                "marker",
+                (
+                    "\"python_full_version < '3.12'\",\n]",
+                    "\"python_full_version < '3.12' --no-binary\",\n]",
+                ),
+            ),
+            "requirement marker with an option": (
+                "marker",
+                ("extra == 'mcp'", "extra == 'a --no-binary :all: b'"),
+            ),
+        }
+        with self.assertRaisesRegex(ValueError, "package"):
+            validate_lock_text(b'version = 1\npackage = ["idna"]\n')
+        with self.assertRaisesRegex(ValueError, "package list"):
+            validate_lock_text(b'version = 1\n[package]\nname = "idna"\n')
+        for label, (reason, (old, new)) in refused.items():
+            with self.subTest(lock=label):
+                self.assertEqual(base.count(old), 1, old)
+                altered = base.replace(old, new)
+                tomllib.loads(altered)
+                with self.assertRaisesRegex(ValueError, reason):
+                    validate_lock_text(altered.encode())
+                # The same alteration of a lock resolved with --no-sources.
+                altered_fresh = altered.replace(
+                    root_requirement, '{ name = "fork-ops", extras = ["mcp"] }'
+                )
+                if altered_fresh != fresh:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        validate_lock_text(altered_fresh.encode(), source_policy="registry-only")
+
+    def test_closed_workspace_package_needs_a_literal_name_version_and_dependency_list(
+        self,
+    ) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        validate_closed_workspace_project = namespace["_validate_closed_workspace_project"]
+        package_text = (REPOSITORY_ROOT / "plugins" / "fork-ops" / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+        dependencies = 'dependencies = [\n  "jsonschema>=4.20",\n  "pyyaml>=6.0.2,<7"\n]\n'
+        poetry = '\n[tool.poetry]\nname = "fork-ops"\nversion = "0.1.0"\n'
+        refused = {
+            "no name": ('name = "fork-ops"\n', ""),
+            "name that is not a string": ('name = "fork-ops"\n', "name = 1\n"),
+            "empty name": ('name = "fork-ops"\n', 'name = ""\n'),
+            "no version": ('version = "0.1.0"\n', ""),
+            "version that is not a string": ('version = "0.1.0"\n', "version = 0.1\n"),
+            "empty version": ('version = "0.1.0"\n', 'version = ""\n'),
+            "no dependencies": (dependencies, ""),
+            "no dependencies, with another tool's table": (dependencies, ""),
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir)
+            package = repo / "plugins" / "fork-ops" / "pyproject.toml"
+            package.parent.mkdir(parents=True)
+            shutil.copy(REPOSITORY_ROOT / "pyproject.toml", repo / "pyproject.toml")
+            package.write_text(package_text, encoding="utf-8")
+            validate_closed_workspace_project(repo)
+            for label, (old, new) in refused.items():
+                with self.subTest(package=label):
+                    self.assertEqual(package_text.count(old), 1, old)
+                    altered = package_text.replace(old, new)
+                    if "tool's table" in label:
+                        altered += poetry
+                    tomllib.loads(altered)
+                    package.write_text(altered, encoding="utf-8")
+                    with self.assertRaisesRegex(
+                        ValueError, "literal name, version, and dependency list"
+                    ):
+                        validate_closed_workspace_project(repo)
+
+    def test_source_lane_fails_its_export_unless_it_holds_only_hashed_requirements(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        prepare = namespace["_prepare_source_candidate_container"]
+        hashed = "anyio==4.0.0 --hash=sha256:" + "1" * 64 + "\n"
+        exports = {
+            "hashed requirements": hashed,
+            "a wheel path": hashed
+            + "./dists/idna-3.0-py3-none-any.whl --hash=sha256:"
+            + "2" * 64
+            + "\n",
+            "a file URL": hashed
+            + "idna @ file:///tmp/idna-3.0-py3-none-any.whl --hash=sha256:"
+            + "2" * 64
+            + "\n",
+            "a source tree": hashed + "./tree\n",
+            "an editable source tree": hashed + "-e ./tree\n",
+            "an option line": hashed + "--no-binary anyio\n",
+            "an unhashed requirement": hashed + "idna==3.0\n",
+        }
+
+        for label, text in exports.items():
+            with self.subTest(export=label), tempfile.TemporaryDirectory() as temp_dir:
+                repo = Path(temp_dir) / "repository"
+                root = Path(temp_dir) / "private"
+                repo.mkdir()
+                root.mkdir()
+                ran: list[str] = []
+
+                def run_command(
+                    check_id: str,
+                    behavior_classes: list[str],
+                    required_ids: list[str],
+                    command: list[str],
+                    *,
+                    text: str = text,
+                    ran: list[str] = ran,
+                    **_: Any,
+                ) -> dict[str, Any]:
+                    ran.append(check_id)
+                    if "--output-file" in command:
+                        Path(command[command.index("--output-file") + 1]).write_text(
+                            text, encoding="utf-8"
+                        )
+                    check = namespace["_blocked_check"](
+                        check_id, behavior_classes, required_ids, ""
+                    )
+                    check.update(status="passed", exit_code=0, command=command)
+                    return check
+
+                with mock.patch.dict(prepare.__globals__, {"_run_command": run_command}):
+                    aggregate, boundary = prepare(
+                        repo,
+                        sys.executable,
+                        root,
+                        source_policy="registry-only",
+                    )
+
+                if label == "hashed requirements":
+                    self.assertEqual(
+                        ran,
+                        [
+                            "candidate_isolation_venv",
+                            "candidate_isolation_export",
+                            "candidate_isolation_sync",
+                        ],
+                    )
+                    self.assertNotIn("export", aggregate["stderr_tail"])
+                else:
+                    self.assertEqual(
+                        ran, ["candidate_isolation_venv", "candidate_isolation_export"]
+                    )
+                    self.assertEqual(aggregate["status"], "failed")
+                    self.assertEqual(aggregate["exit_code"], 1)
+                    self.assertIn("source_candidate_isolation export", aggregate["stderr_tail"])
+                    self.assertIn("were not installed", aggregate["stderr_tail"])
+                    self.assertIsNone(boundary)
+
+    def test_fresh_resolution_refuses_a_resolved_lock_with_unsafe_text(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        fresh_resolution_check = namespace["_fresh_resolution_check"]
+        digest = "1" * 64
+        author = self._closed_lock_text()
+        plain = author.replace(', editable = "plugins/fork-ops" }]', " }]")
+        self.assertNotEqual(plain, author)
+        resolved_locks = {
+            "plain": plain,
+            "unsafe": plain.replace(f'hash = "sha256:{digest}"', f'hash = "sha256:{digest}\\n"'),
+            "workspace sources on": author,
+            "another registry": plain.replace(
+                'source = { registry = "https://pypi.org/simple" }\nwheels',
+                'source = { registry = "https://example.invalid/simple" }\nwheels',
+            ),
+        }
+        expected_reasons = {
+            "unsafe": "SHA-256",
+            "workspace sources on": "location",
+            "another registry": "source",
+        }
+
+        for label, resolved_lock in resolved_locks.items():
+            with self.subTest(lock=label), tempfile.TemporaryDirectory() as temp_dir:
+                snapshot = Path(temp_dir)
+                (snapshot / "plugins" / "fork-ops").mkdir(parents=True)
+                (snapshot / "pyproject.toml").write_text("", encoding="utf-8")
+                (snapshot / "plugins" / "fork-ops" / "pyproject.toml").write_text(
+                    "", encoding="utf-8"
+                )
+                (snapshot / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+                def run_command(
+                    check_id: str,
+                    behavior_classes: list[str],
+                    required_ids: list[str],
+                    command: list[str],
+                    *,
+                    resolved_lock: str = resolved_lock,
+                    snapshot: Path = snapshot,
+                    **_: Any,
+                ) -> dict[str, Any]:
+                    (snapshot / "uv.lock").write_text(resolved_lock, encoding="utf-8")
+                    check = namespace["_blocked_check"](
+                        check_id, behavior_classes, required_ids, ""
+                    )
+                    check.update(status="passed", exit_code=0, command=command)
+                    return check
+
+                def closed_project_policy(_repo: Path) -> dict[str, object]:
+                    return {}
+
+                with mock.patch.dict(
+                    fresh_resolution_check.__globals__,
+                    {
+                        "_run_command": run_command,
+                        "_validate_closed_workspace_project": closed_project_policy,
+                    },
+                ):
+                    check = fresh_resolution_check(
+                        snapshot,
+                        sys.executable,
+                        candidate_container=False,
+                    )
+
+                if label == "plain":
+                    self.assertEqual(check["status"], "passed", check["stderr_tail"])
+                    self.assertIn("output_lock_sha256", check["resolver"])
+                else:
+                    self.assertNotEqual(resolved_lock, plain)
+                    self.assertEqual(check["status"], "failed")
+                    self.assertIn("output validation failed", check["stderr_tail"])
+                    self.assertIn(expected_reasons[label], check["stderr_tail"])
+                    self.assertNotIn("output_lock_sha256", check["resolver"])
+
+    def test_locked_exports_refuse_everything_but_hashed_requirements(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+
+        def provenance(path: Path) -> dict[str, Any]:
+            return namespace["_requirements_provenance"](path, "scope")
+
+        readers = {
+            "provenance": provenance,
+            "names": namespace["_normalized_requirement_names"],
+            "versions": namespace["_normalized_requirement_versions"],
+        }
+        first = "anyio==4.0.0 --hash=sha256:" + "1" * 64
+        second = (
+            "colorama==0.4.6 ; sys_platform == 'win32' \\\n"
+            "    --hash=sha256:" + "2" * 64 + " \\\n"
+            "    --hash=sha256:" + "3" * 64
+        )
+        accepted = f"# a comment\n{first}\n\n{second}\n"
+        refused = {
+            "option line": f"{first}\n--no-binary anyio\n",
+            "index option line": f"--index-url https://example.invalid/simple\n{first}\n",
+            "short option line": f"{first}\n-r other.txt\n",
+            "source tree option line": f"{first}\n--editable ./tree\n",
+            "indented option line": f"{first}\n    --no-binary anyio\n",
+            "option after the hashes": f"{first} --no-binary anyio\n",
+            "option on a continued line": f"{first} \\\n--no-binary anyio\n",
+            "continued line without a hash": f"{first} \\\n",
+            "comment ending in a continuation": f"{first}\n# note \\\n--no-binary anyio\n",
+            "trailing comment": f"{first} # note\n",
+            "trailing comment and continuation": f"{first} # note \\\n--no-binary anyio\n",
+            "carriage return": f"{first}\r--no-binary anyio\n",
+            "form feed": f"{first}\n\x0c--no-binary anyio\n",
+            "line separator": f"{first}\n\u2028--no-binary anyio\n",
+            "byte order mark": f"\ufeff{first}\n",
+            "no-break space": f"{first}\n\xa0--no-binary anyio\n",
+            "hash of another kind": "anyio==4.0.0 --hash=md5:" + "1" * 32 + "\n",
+            "hash with text after it": f"{first}x\n",
+            "unhashed requirement": "anyio==4.0.0\n",
+            "direct reference": "anyio @ https://example.invalid/a.whl --hash=sha256:"
+            + "1" * 64
+            + "\n",
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            exported = Path(temp_dir) / "exported.txt"
+            exported.write_text(accepted, encoding="utf-8")
+            self.assertEqual(readers["provenance"](exported)["requirement_count"], 2)
+            self.assertEqual(readers["names"](exported), {"anyio", "colorama"})
+            self.assertEqual(readers["versions"](exported), {"anyio": "4.0.0", "colorama": "0.4.6"})
+            for label, text in refused.items():
+                exported.write_text(text, encoding="utf-8")
+                for reader_name, reader in readers.items():
+                    with self.subTest(text=label, reader=reader_name):
+                        with self.assertRaises(ValueError):
+                            reader(exported)
 
     def test_hosted_locked_workspace_modes_keep_the_closed_source_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -861,8 +1911,11 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 if command[:3] == ["uv", "pip", "compile"]
             ]
             self.assertEqual(len(scope_exports), 20)
-            self.assertTrue(all("--python" not in command for command in scope_exports))
             self.assertEqual(len(marker_projections), 20)
+            trusted_interpreters = {sys.executable, str(Path(sys.executable).resolve())}
+            for command in [*scope_exports, *marker_projections]:
+                self.assertEqual(command.count("--python"), 1)
+                self.assertIn(command[command.index("--python") + 1], trusted_interpreters)
             self.assertEqual(
                 {
                     minor: sum(
@@ -996,7 +2049,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
     def test_workflow_pinned_uv_projects_universal_lock_markers_per_minor(self) -> None:
         uv = shutil.which("uv")
         if uv is None:
-            self.skipTest("The candidate container intentionally does not contain uv")
+            self.skipTest("The candidate container intentionally does not provide uv on PATH")
         version = subprocess.run(
             [uv, "--version"],
             check=False,
@@ -1035,6 +2088,8 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     "--no-header",
                     "--output-file",
                     str(locked),
+                    "--python",
+                    sys.executable,
                 ],
                 cwd=REPOSITORY_ROOT,
                 env=environment,
@@ -1062,6 +2117,8 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                             "--generate-hashes",
                             "--output-file",
                             str(projected),
+                            "--python",
+                            sys.executable,
                         ],
                         cwd=REPOSITORY_ROOT,
                         env=environment,
@@ -3175,6 +4232,54 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             self.assertTrue(swapped)
 
     @unittest.skipIf(os.name == "nt", "This test exercises POSIX dirfd semantics.")
+    def test_source_snapshot_leaves_out_tracked_virtual_environments(self) -> None:
+        # Host uv treats a `.venv` beside a project as that project's environment and
+        # starts its interpreter, even when the command names another one. Leaving
+        # every `.venv` path out of the snapshot is what keeps host uv off it.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fixture_root = Path(temp_dir)
+            repo = self._create_fixture_repository(fixture_root)
+            planted = [
+                ".venv/bin/python",
+                ".venv/pyvenv.cfg",
+                "plugins/fork-ops/.venv/bin/python",
+                "plugins/fork-ops/.venv/pyvenv.cfg",
+            ]
+            kept = ["plugins/fork-ops/venv/pyvenv.cfg", "venv/pyvenv.cfg"]
+            for relative in (*planted, *kept):
+                path = repo / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("home = /nonexistent\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "--force", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-qm", "environments"],
+                check=True,
+            )
+            tracked = subprocess.run(
+                ["git", "-C", str(repo), "ls-files"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.splitlines()
+            self.assertLessEqual({*planted, *kept}, set(tracked))
+            namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+            snapshotter = namespace["_verified_execution_snapshot"]
+            self.assertIn(".venv", namespace["SOURCE_SNAPSHOT_EXCLUDES"])
+
+            with snapshotter(repo, (repo / "uv.lock").read_bytes(), []) as (snapshot, _digest):
+                copied = sorted(
+                    path.relative_to(snapshot).as_posix() for path in snapshot.rglob("*")
+                )
+
+            self.assertIn("pyproject.toml", copied)
+            for relative in kept:
+                self.assertIn(relative, copied)
+            self.assertEqual(
+                [relative for relative in copied if ".venv" in Path(relative).parts],
+                [],
+            )
+
+    @unittest.skipIf(os.name == "nt", "This test exercises POSIX dirfd semantics.")
     def test_candidate_root_binding_spans_identity_snapshot_and_diff_reads(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             fixture_root = Path(temp_dir)
@@ -3256,6 +4361,65 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     ["evidence_finalization"],
                 )
                 self.assertIn("regular non-symlink", evidence["checks"][0]["stderr_tail"])
+
+    def test_validation_refuses_unsafe_lock_text_before_running_uv(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fixture_root = Path(temp_dir)
+            repo = self._create_fixture_repository(fixture_root)
+            sentinel = fixture_root / "uv-operation"
+            fake_bin = self._create_fake_uv(fixture_root, operation_sentinel=sentinel)
+            closed = self._closed_lock_text()
+            refused_locks = {
+                "SHA-256": closed.replace(
+                    'hash = "sha256:' + "1" * 64 + '"', 'hash = "sha256:' + "1" * 64 + '\\n"'
+                ),
+                "source": closed.replace(
+                    'source = { registry = "https://pypi.org/simple" }\nwheels',
+                    'source = { directory = "tree" }\nwheels',
+                ),
+            }
+            env = os.environ.copy()
+            env["PATH"] = os.pathsep.join((str(fake_bin), env["PATH"]))
+            for (reason, lock_text), mode in itertools.product(
+                refused_locks.items(), ("locked-source", "fresh-source", "build", "installed")
+            ):
+                self.assertNotEqual(lock_text, closed)
+                if (repo / "uv.lock").read_text(encoding="utf-8") != lock_text:
+                    (repo / "uv.lock").write_text(lock_text, encoding="utf-8")
+                    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "lock"], check=True)
+                with self.subTest(mode=mode, reason=reason):
+                    output_path = fixture_root / f"{mode}.json"
+                    arguments = [
+                        sys.executable,
+                        str(VALIDATION_ENTRYPOINT),
+                        "--mode",
+                        mode,
+                        "--interpreter",
+                        sys.executable,
+                        "--repo",
+                        str(repo),
+                        "--output",
+                        str(output_path),
+                    ]
+                    if mode in {"build", "installed"}:
+                        arguments.extend(["--artifact-dir", str(fixture_root / "candidate")])
+
+                    completed = subprocess.run(
+                        arguments,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                    )
+
+                    self.assertEqual(completed.returncode, 1, completed.stderr)
+                    evidence = json.loads(output_path.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        [check["id"] for check in evidence["checks"]],
+                        ["evidence_finalization"],
+                    )
+                    self.assertIn(reason, evidence["checks"][0]["stderr_tail"])
+                    self.assertFalse(sentinel.exists(), "uv ran on the refused lock")
 
     @unittest.skipIf(os.name == "nt", "This test requires POSIX symlink semantics.")
     def test_validation_refuses_a_symlink_evidence_output_without_overwriting_target(
@@ -3388,7 +4552,10 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
 
         self.assertTrue(action_references)
         self.assertTrue(all(re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref) for ref in action_references))
-        self.assertIn("  pull_request_target:\n", workflows[0])
+        self.assertIn(
+            "  pull_request_target:\n    branches:\n      - main\n  push:\n",
+            workflows[0],
+        )
         self.assertNotIn("  pull_request:\n", workflows[0])
         self.assertIn(
             "activates only after this workflow exists on the default branch",
@@ -3952,14 +5119,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                         )
                         raise SystemExit(97)
                     output_value = export_args[export_args.index("--output-file") + 1]
-                    scope_inventory_export = "fork-ops-package-scopes-" in output_value
-                    if scope_inventory_export and "--python" in export_args:
-                        print(
-                            "scope inventory export unexpectedly required an installed interpreter",
-                            file=sys.stderr,
-                        )
-                        raise SystemExit(97)
-                    if not scope_inventory_export and export_args.count("--python") != 1:
+                    if export_args.count("--python") != 1:
                         print(
                             f"unexpected fake uv export argv: {{export_args!r}}",
                             file=sys.stderr,
@@ -4114,9 +5274,16 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                         "--no-annotate",
                         "--generate-hashes",
                         "--output-file",
+                        sys.argv[13],
+                        "--python",
                         sys.argv[-1],
                     ]
-                    if len(sys.argv) != 14 or sys.argv[1:] != expected:
+                    if (
+                        len(sys.argv) != 16
+                        or sys.argv[1:] != expected
+                        or sys.argv[-1]
+                        not in {{sys.executable, str(Path(sys.executable).resolve())}}
+                    ):
                         print(
                             f"unexpected fake uv pip compile argv: {{sys.argv[1:]!r}}",
                             file=sys.stderr,
@@ -4137,23 +5304,50 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                                 "",
                             )
                         )
-                    Path(sys.argv[-1]).write_text("\\n".join(filtered) + "\\n")
+                    Path(sys.argv[13]).write_text("\\n".join(filtered) + "\\n")
                     raise SystemExit(0)
                 if len(sys.argv) > 2 and sys.argv[1:3] == ["pip", "sync"]:
                     import os
 
+                    from pathlib import Path
+
+                    separate_location = []
+                    if sys.argv[5:6] == ["--target"]:
+                        separate_location = sys.argv[5:7]
+                        pinned_wheel = Path(sys.argv[-1]).read_text().splitlines()[-1]
+                        if (
+                            sys.argv[4]
+                            not in {{sys.executable, str(Path(sys.executable).resolve())}}
+                            or not Path(sys.argv[6]).is_dir()
+                            or any(Path(sys.argv[6]).iterdir())
+                            or not pinned_wheel.startswith("fork-ops @ file:///")
+                            or ".whl --hash=sha256:" not in pinned_wheel
+                        ):
+                            print(
+                                f"unexpected fake uv pip sync argv: {{sys.argv[1:]!r}}",
+                                file=sys.stderr,
+                            )
+                            raise SystemExit(97)
+                    # Only the local installed sync keeps `--strict`. The hosted
+                    # installed sync and the source and build syncs omit it, so uv
+                    # does not read the filled location back as an environment.
+                    read_back = (
+                        ["--strict"]
+                        if Path(sys.argv[-1]).name == "runtime-requirements.txt"
+                        else []
+                    )
                     expected = [
                         "pip",
                         "sync",
                         "--python",
                         sys.argv[4],
-                        "--strict",
+                        *(separate_location or read_back),
                         "--require-hashes",
                         "--only-binary",
                         ":all:",
                         sys.argv[-1],
                     ]
-                    if len(sys.argv) != 10 or sys.argv[1:] != expected:
+                    if sys.argv[1:] != expected:
                         print(
                             f"unexpected fake uv pip sync argv: {{sys.argv[1:]!r}}",
                             file=sys.stderr,
@@ -4564,6 +5758,51 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     if value.startswith("python:") and "@sha256:" in value
                 )
                 isolated_python = sys.argv[image_index + 1 :]
+                if isolated_python == [
+                    "/opt/fork-ops/uv",
+                    "pip",
+                    "check",
+                    "--python",
+                    "/usr/local/bin/python",
+                ]:
+                    check_flags = {{
+                        "--network=none",
+                        "--read-only",
+                        "--cap-drop=ALL",
+                        "--security-opt=no-new-privileges",
+                        "--env=UV_NO_CONFIG=1",
+                        "--env=UV_PYTHON_DOWNLOADS=never",
+                    }}
+                    mounts = [value for value in sys.argv if value.startswith("--mount=")]
+                    installed_mounts = [
+                        value
+                        for value in mounts
+                        if "dst=/usr/local/lib/python" in value
+                        and value.endswith("/site-packages,readonly")
+                    ]
+                    uv_mounts = [
+                        value
+                        for value in mounts
+                        if value.endswith(",dst=/opt/fork-ops/uv,readonly")
+                    ]
+                    if (
+                        not check_flags.issubset(sys.argv)
+                        or len(mounts) != 2
+                        or len(installed_mounts) != 1
+                        or len(uv_mounts) != 1
+                    ):
+                        print(
+                            "installed dependency check container boundary is incomplete",
+                            file=sys.stderr,
+                        )
+                        raise SystemExit(98)
+                    installed = pathlib.Path(
+                        installed_mounts[0].split("src=", 1)[1].split(",dst=", 1)[0]
+                    )
+                    if not installed.is_dir() or (installed / "pyvenv.cfg").exists():
+                        print("installed location is not a plain directory", file=sys.stderr)
+                        raise SystemExit(98)
+                    raise SystemExit(0)
                 if isolated_python[:1] == ["/opt/fork-ops/uv"]:
                     resolver_flags = {{
                         "--read-only",

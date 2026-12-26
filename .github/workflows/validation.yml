@@ -1,10 +1,12 @@
 name: Validation
 
 on:
-  # PR orchestration is loaded from the base branch. The PR head is checked out
+  # PR orchestration is loaded from the default branch. The PR head is checked out
   # only as candidate data and is never used as a host-side producer. This
   # activates only after this workflow exists on the default branch.
   pull_request_target:
+    branches:
+      - main
   push:
     branches:
       - main
@@ -29,7 +31,7 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ github.repository }}
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.sha }}
           path: trusted-verifier
           persist-credentials: false
       - name: Check out candidate as data
@@ -78,7 +80,7 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ github.repository }}
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.sha }}
           path: trusted-verifier
           persist-credentials: false
       - name: Check out candidate as data
@@ -140,7 +142,7 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ github.repository }}
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.sha }}
           path: trusted-verifier
           persist-credentials: false
       - name: Check out candidate as data

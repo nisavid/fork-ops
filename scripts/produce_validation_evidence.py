@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import platform
@@ -147,6 +148,7 @@ RELEASE_PREFLIGHT_KEY_BYTES = 32
 RELEASE_PREFLIGHT_RECEIPT_VERSION = "1.0"
 _COMMAND_TIMEOUT_SECONDS = DEFAULT_COMMAND_TIMEOUT_SECONDS
 _VALIDATION_DEADLINE: float | None = None
+REAL_UV_TEST_VARIABLE = "FORK_OPS_VALIDATION_REAL_UV"
 _TRUSTED_UV_EXECUTABLE: Path | None = None
 _TRUSTED_UV_SHA256 = ""
 _TRUSTED_GIT_EXECUTABLE: Path | None = None
@@ -156,6 +158,9 @@ SOURCE_SNAPSHOT_EXCLUDES = {
     ".pyrefly_cache",
     ".pytest_cache",
     ".ruff_cache",
+    # Security control, not a cache name: host uv treats a `.venv` beside a project
+    # as that project's environment and starts its interpreter, even when the
+    # command names another one. Leaving it out keeps host uv off a candidate's.
     ".venv",
     "__pycache__",
     "build",
@@ -1163,6 +1168,7 @@ def _source_candidate_container_command(
     python_args: list[str],
     *,
     executable_test_temp: bool = False,
+    test_uv: Path | None = None,
     scratch: Path | None = None,
 ) -> list[str]:
     command = [
@@ -1180,6 +1186,14 @@ def _source_candidate_container_command(
             (
                 "--tmpfs=/test-tmp:rw,exec,nosuid,nodev,size=256m,mode=1777",
                 "--env=TMPDIR=/test-tmp",
+            )
+        )
+    if test_uv is not None:
+        # The candidate test suite checks installation behavior against the real uv.
+        command.extend(
+            (
+                f"--mount=type=bind,src={test_uv},dst=/opt/fork-ops/uv,readonly",
+                f"--env={REAL_UV_TEST_VARIABLE}=/opt/fork-ops/uv",
             )
         )
     if scratch is not None:
@@ -1267,6 +1281,15 @@ def _prepare_source_candidate_container(
                 env=subprocess_env,
             ),
         ]
+        export_check = parts[1]
+        if export_check["status"] == "passed":
+            # Host uv reads this export next, so it must hold only hashed requirements.
+            try:
+                _requirements_provenance(requirements, "source_candidate_isolation")
+            except (OSError, UnicodeError, ValueError) as exc:
+                export_check["status"] = "failed"
+                export_check["exit_code"] = 1
+                export_check["stderr_tail"] = str(exc)
         environment_python = environment / ("Scripts" if os.name == "nt" else "bin") / (
             "python.exe" if os.name == "nt" else "python"
         )
@@ -1282,7 +1305,6 @@ def _prepare_source_candidate_container(
                         "sync",
                         "--python",
                         str(environment_python),
-                        "--strict",
                         "--require-hashes",
                         "--only-binary",
                         ":all:",
@@ -1921,6 +1943,7 @@ def _source_checks_in_boundary(
         scope_inventory
         or _package_scope_inventory_check(
             repo,
+            interpreter,
             subprocess_env=process_environment,
         )
     )
@@ -2006,6 +2029,7 @@ def _source_checks_in_boundary(
                         "-q",
                     ],
                     executable_test_temp=True,
+                    test_uv=_trusted_uv_executable(),
                     scratch=coverage_dir,
                 )
                 if candidate_boundary is not None
@@ -2393,8 +2417,21 @@ def _validate_closed_workspace_project(repo: Path) -> dict[str, object]:
     for relative in ("uv.toml", ".uv.toml"):
         if (repo / relative).exists():
             raise ValueError(f"Closed workspace rejects candidate uv config {relative}")
+    package_project = package.get("project")
+    # uv reads a member's metadata without building it only when these are literal.
+    if (
+        not isinstance(package_project, dict)
+        or not isinstance(package_project.get("name"), str)
+        or not package_project["name"]
+        or not isinstance(package_project.get("version"), str)
+        or not package_project["version"]
+        or not isinstance(package_project.get("dependencies"), list)
+    ):
+        raise ValueError(
+            "Closed workspace package requires a literal name, version, and dependency list"
+        )
     dependencies: list[str] = []
-    for project in (root.get("project"), package.get("project")):
+    for project in (root.get("project"), package_project):
         if not isinstance(project, dict):
             raise ValueError("Closed workspace project metadata is malformed")
         if project.get("requires-python") != ">=3.11":
@@ -2791,6 +2828,12 @@ def _fresh_resolution_check(
             for relative in ("uv.toml", ".uv.toml"):
                 if (snapshot / relative).exists():
                     raise ValueError(f"Fresh resolver created forbidden config {relative}")
+            # Host uv reads the resolved lock next, so it gets the candidate lock's check,
+            # in the form uv writes when it resolves with --no-sources.
+            _validate_lock_text(
+                _read_bytes(snapshot / "uv.lock"),
+                source_policy="registry-only",
+            )
             check["resolver"]["output_lock_sha256"] = _sha256(snapshot / "uv.lock")
         except (OSError, ValueError, RuntimeError) as exc:
             check["status"] = "failed"
@@ -2879,6 +2922,7 @@ def _fresh_source_checks(
             with _minimal_subprocess_environment(Path(inventory_dir)) as environment:
                 scope_inventory = _package_scope_inventory_check(
                     snapshot,
+                    interpreter,
                     subprocess_env=environment,
                 )
         lock_digest = _sha256(snapshot / "uv.lock")
@@ -2916,26 +2960,305 @@ def _fresh_source_checks(
         return checks, lock_digest, scope_provenance
 
 
-def _requirements_provenance(path: Path, scope: str) -> dict[str, Any]:
+_LOCK_HASH = re.compile(r"sha256:[0-9a-f]{64}")
+_LOCK_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_LOCK_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+_LOCK_VERSION = re.compile(r"[0-9][0-9A-Za-z.!+]*")
+_LOCK_MARKER = re.compile(r"(?:[a-z_.<>=!~() ]|'[A-Za-z0-9_.*+-]*')+")
+_LOCK_FILE_URL_PREFIX = "https://files.pythonhosted.org/packages/"
+_LOCK_FILE_URL_PATH = re.compile(r"[A-Za-z0-9._/+-]+")
+_LOCK_REGISTRY_SOURCE = {"registry": "https://pypi.org/simple"}
+_LOCK_WORKSPACE_SOURCES = {
+    "fork-ops": {"editable": "plugins/fork-ops"},
+    "fork-ops-workspace": {"virtual": "."},
+}
+_LOCK_TOP_LEVEL_KEYS = frozenset(
+    {"version", "revision", "requires-python", "resolution-markers", "manifest", "package"}
+)
+_LOCK_DEPENDENCY_KEYS = frozenset({"name", "version", "source", "marker", "extra"})
+_LOCK_REGISTRY_PACKAGE_KEYS = frozenset(
+    {
+        "name",
+        "version",
+        "source",
+        "resolution-markers",
+        "dependencies",
+        "optional-dependencies",
+        "sdist",
+        "wheels",
+    }
+)
+_LOCK_WORKSPACE_PACKAGE_KEYS = frozenset(
+    {
+        "name",
+        "version",
+        "source",
+        "default-groups",
+        "dependencies",
+        "optional-dependencies",
+        "dev-dependencies",
+        "metadata",
+    }
+)
+_LOCK_FILE_KEYS = frozenset({"url", "hash", "size", "upload-time"})
+_LOCK_METADATA_KEYS = frozenset({"requires-dist", "requires-dev", "provides-extras"})
+_LOCK_REQUIREMENT_KEYS = frozenset({"name", "specifier", "marker", "extras"})
+_LOCK_ROOT_REQUIREMENT_ON_MEMBER = ("fork-ops-workspace", "requires-dist", "fork-ops")
+_EXPORT_HASH_OPTION = re.compile(r"--hash=sha256:[0-9a-f]{64}")
+_EXPORT_REQUIREMENT = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)")
+
+
+def _lock_table(value: object, allowed: frozenset[str] | None, where: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"uv.lock holds a {where} that is not a table")
+    if allowed is not None:
+        unsupported = sorted(set(value) - allowed)
+        if unsupported:
+            raise ValueError(f"uv.lock holds an unsupported {where} key: {unsupported[0]}")
+    return value
+
+
+def _lock_list(value: object, where: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise ValueError(f"uv.lock holds a {where} that is not a list")
+    return value
+
+
+def _lock_name(value: object) -> str:
+    if not isinstance(value, str) or _LOCK_NAME.fullmatch(value) is None:
+        raise ValueError("uv.lock holds a name that is not a plain package name")
+    return re.sub(r"[-_.]+", "-", value).lower()
+
+
+def _lock_version(value: object) -> None:
+    if not isinstance(value, str) or _LOCK_VERSION.fullmatch(value) is None:
+        raise ValueError("uv.lock holds a package version that is not a plain version")
+
+
+def _lock_marker(value: object) -> None:
+    if not isinstance(value, str) or _LOCK_MARKER.fullmatch(value) is None:
+        raise ValueError("uv.lock holds a marker with unsupported text")
+
+
+def _validate_lock_dependency_entries(package: dict[str, Any]) -> None:
+    entry_lists = [_lock_list(package.get("dependencies", []), "dependency list")]
+    for key in ("optional-dependencies", "dev-dependencies"):
+        for group, entries in _lock_table(package.get(key, {}), None, key).items():
+            _lock_name(group)
+            entry_lists.append(_lock_list(entries, "dependency list"))
+    for entry in itertools.chain.from_iterable(entry_lists):
+        _lock_name(_lock_table(entry, _LOCK_DEPENDENCY_KEYS, "dependency entry").get("name"))
+        if "version" in entry:
+            _lock_version(entry["version"])
+        # uv writes a source here only to tell two locked versions of one package apart.
+        if "source" in entry and entry["source"] != _LOCK_REGISTRY_SOURCE:
+            raise ValueError("uv.lock names a dependency source other than the PyPI registry")
+        if "marker" in entry:
+            _lock_marker(entry["marker"])
+        for extra in _lock_list(entry.get("extra", []), "dependency extra list"):
+            _lock_name(extra)
+
+
+def _validate_lock_registry_files(package: dict[str, Any]) -> None:
+    files = list(_lock_list(package.get("wheels", []), "wheel list"))
+    if "sdist" in package:
+        files.append(package["sdist"])
+    if not files:
+        raise ValueError("uv.lock holds a registry package without a hashed file")
+    for file in files:
+        _lock_table(file, _LOCK_FILE_KEYS, "file entry")
+        url = file.get("url")
+        if not isinstance(url, str) or not url.startswith(_LOCK_FILE_URL_PREFIX):
+            raise ValueError("uv.lock names a file outside the PyPI file host")
+        # No percent-encoding and no `.`, `..`, or empty segment: the path stays
+        # under the packages folder however the address is read.
+        path = url.removeprefix(_LOCK_FILE_URL_PREFIX)
+        if _LOCK_FILE_URL_PATH.fullmatch(path) is None or not {"", ".", ".."}.isdisjoint(
+            path.split("/")
+        ):
+            raise ValueError(
+                "uv.lock names a file whose address holds an unsupported character or segment"
+            )
+        if "hash" not in file:
+            raise ValueError("uv.lock holds a registry file without a hash")
+        if type(file.get("size", 0)) is not int or not isinstance(file.get("upload-time", ""), str):
+            raise ValueError("uv.lock holds a file entry with an unsupported size or upload time")
+
+
+def _validate_lock_workspace_metadata(
+    package: dict[str, Any],
+    package_name: str,
+    source_policy: SourcePolicy,
+) -> None:
+    metadata = _lock_table(package.get("metadata", {}), _LOCK_METADATA_KEYS, "metadata")
+    for extra in _lock_list(metadata.get("provides-extras", []), "extra list"):
+        _lock_name(extra)
+    for group in _lock_list(package.get("default-groups", []), "default group list"):
+        _lock_name(group)
+    requirement_lists = [("requires-dist", metadata.get("requires-dist", []))]
+    requires_dev = _lock_table(metadata.get("requires-dev", {}), None, "requires-dev")
+    for group, entries in requires_dev.items():
+        _lock_name(group)
+        requirement_lists.append(("requires-dev", entries))
+    for list_name, entries in requirement_lists:
+        for entry in _lock_list(entries, "requirement list"):
+            name = _lock_name(_lock_table(entry, None, "requirement entry").get("name"))
+            location: dict[str, str] = {}
+            # With workspace sources on, uv records where the root's requirement on the
+            # member comes from. A lock resolved with --no-sources records no location.
+            if (
+                source_policy == "closed-workspace"
+                and (package_name, list_name, name) == _LOCK_ROOT_REQUIREMENT_ON_MEMBER
+                and "editable" in entry
+            ):
+                location = {"editable": "plugins/fork-ops"}
+            extra_keys = {key: entry[key] for key in entry if key not in _LOCK_REQUIREMENT_KEYS}
+            if extra_keys != location:
+                raise ValueError(
+                    "uv.lock holds a requirement entry that names a location "
+                    f"or holds an unsupported key: {sorted(extra_keys)[0]}"
+                )
+            if not isinstance(entry.get("specifier", ""), str):
+                raise ValueError("uv.lock holds a requirement specifier that is not a string")
+            if "marker" in entry:
+                _lock_marker(entry["marker"])
+            for extra in _lock_list(entry.get("extras", []), "requirement extra list"):
+                _lock_name(extra)
+
+
+def _validate_lock_locations(document: dict[str, Any], source_policy: SourcePolicy) -> None:
+    """Accept only the tables, keys, and locations uv writes for this workspace."""
+    _lock_table(document, _LOCK_TOP_LEVEL_KEYS, "top-level")
+    for key in ("version", "revision"):
+        if type(document.get(key, 0)) is not int:
+            raise ValueError(f"uv.lock holds a {key} that is not a whole number")
+    if not isinstance(document.get("requires-python", ""), str):
+        raise ValueError("uv.lock holds a requires-python value that is not a string")
+    for marker in _lock_list(document.get("resolution-markers", []), "resolution marker list"):
+        _lock_marker(marker)
+    manifest = _lock_table(document.get("manifest", {}), frozenset({"members"}), "manifest")
+    for member in _lock_list(manifest.get("members", []), "manifest member list"):
+        if not isinstance(member, str) or member not in _LOCK_WORKSPACE_SOURCES:
+            raise ValueError("uv.lock manifest names a member outside this workspace")
+    workspace_packages: set[str] = set()
+    for package in _lock_list(document.get("package", []), "package list"):
+        name = _lock_name(_lock_table(package, None, "package").get("name"))
+        workspace_source = _LOCK_WORKSPACE_SOURCES.get(name)
+        if workspace_source is None:
+            _lock_table(package, _LOCK_REGISTRY_PACKAGE_KEYS, "registry package")
+            if package.get("source") != _LOCK_REGISTRY_SOURCE:
+                raise ValueError(
+                    f"uv.lock names a package source other than the PyPI registry: {name}"
+                )
+            _lock_version(package.get("version"))
+            for marker in _lock_list(package.get("resolution-markers", []), "marker list"):
+                _lock_marker(marker)
+            _validate_lock_registry_files(package)
+        else:
+            _lock_table(package, _LOCK_WORKSPACE_PACKAGE_KEYS, "workspace package")
+            if name in workspace_packages:
+                raise ValueError(f"uv.lock lists a workspace package more than once: {name}")
+            workspace_packages.add(name)
+            if package.get("source") != workspace_source:
+                raise ValueError(
+                    f"uv.lock names a workspace package source other than its own: {name}"
+                )
+            if "version" in package:
+                _lock_version(package["version"])
+            _validate_lock_workspace_metadata(package, name, source_policy)
+        _validate_lock_dependency_entries(package)
+
+
+def _validate_lock_text(
+    lock_bytes: bytes,
+    *,
+    source_policy: SourcePolicy = "closed-workspace",
+) -> None:
+    """Refuse lock text that could give host uv anything but hashed registry requirements.
+
+    Host uv reads this lock, exports requirements from it, and reads those again.
+    A lock is accepted only when every hash is a plain SHA-256 digest, no key or
+    string holds a control character or a line break, and it holds only the
+    tables and keys uv writes for this workspace. The only locations it may name
+    are the PyPI registry, files on the PyPI file host, the member as the
+    editable tree plugins/fork-ops, and the workspace root as a virtual project.
+    The source policy says which form the workspace root's requirement on the
+    member takes: with a location when workspace sources are on, without one in
+    a lock resolved with --no-sources.
+    """
+    if source_policy not in ("closed-workspace", "registry-only"):
+        raise ValueError(f"Unsupported validation source policy: {source_policy}")
+    try:
+        document = tomllib.loads(lock_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"uv.lock is not valid TOML: {exc}") from exc
+    pending: list[tuple[str, object]] = [("", document)]
+    while pending:
+        key, value = pending.pop()
+        if key == "hash":
+            if not isinstance(value, str) or _LOCK_HASH.fullmatch(value) is None:
+                raise ValueError("uv.lock holds a hash that is not a plain SHA-256 digest")
+        elif isinstance(value, dict):
+            if any(_LOCK_CONTROL_CHARACTER.search(child_key) for child_key in value):
+                raise ValueError("uv.lock holds a control character in a key")
+            pending.extend(value.items())
+        elif isinstance(value, list):
+            pending.extend((key, item) for item in value)
+        elif isinstance(value, str) and _LOCK_CONTROL_CHARACTER.search(value):
+            raise ValueError("uv.lock holds a control character in a string")
+    _validate_lock_locations(document, source_policy)
+
+
+def _locked_requirements(path: Path, scope: str) -> list[tuple[str, str]]:
+    """Return the name and version of each requirement in exported requirements text.
+
+    uv reads this text again, so the verifier refuses whatever the two could read
+    differently instead of skipping it. The text may hold only printable ASCII in
+    comment lines and in exact, hashed requirements. A requirement may continue
+    only into a SHA-256 hash, and may carry no other option.
+    """
     text = _read_text(path)
-    logical_lines = text.replace("\\\n", " ").splitlines()
-    requirements = [
-        line.strip()
-        for line in logical_lines
-        if line.strip() and not line.lstrip().startswith(("#", "--"))
-    ]
-    unhashed = [line for line in requirements if "--hash=sha256:" not in line]
-    non_registry = [
-        line
-        for line in requirements
-        if re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*==[^\s;\\]+", line) is None
-    ]
+    if re.fullmatch(r"[\x20-\x7e\n]*", text) is None:
+        raise ValueError(f"{scope} export contains characters other than printable ASCII")
+    lines = text.split("\n")
+    requirements: list[tuple[str, str]] = []
+    position = 0
+    while position < len(lines):
+        line = lines[position].strip()
+        position += 1
+        while line.endswith("\\") and not line.startswith("#"):
+            continued = lines[position].strip() if position < len(lines) else ""
+            position += 1
+            if _EXPORT_HASH_OPTION.fullmatch(continued.removesuffix("\\").rstrip()) is None:
+                raise ValueError(
+                    f"{scope} export has a continued line that does not hold a SHA-256 hash"
+                )
+            line = f"{line[:-1].rstrip()} {continued}"
+        if "\\" in line:
+            raise ValueError(f"{scope} export contains a backslash outside a line continuation")
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("-"):
+            raise ValueError(f"{scope} export contains an option line")
+        if "#" in line:
+            raise ValueError(f"{scope} export contains a comment on a requirement line")
+        requirement, *rest = line.split()
+        options = [token for token in rest if token.startswith("-")]
+        if any(_EXPORT_HASH_OPTION.fullmatch(option) is None for option in options):
+            raise ValueError(f"{scope} export contains an option other than a SHA-256 hash")
+        if not options:
+            raise ValueError(f"{scope} export contains requirements without SHA-256 hashes")
+        match = _EXPORT_REQUIREMENT.match(requirement)
+        if match is None or requirement[match.end() :][:1] not in {"", ";"}:
+            raise ValueError(f"{scope} export contains non-registry or non-exact requirements")
+        requirements.append((re.sub(r"[-_.]+", "-", match.group(1)).lower(), match.group(2)))
     if not requirements:
         raise ValueError(f"{scope} export did not contain any requirements")
-    if unhashed:
-        raise ValueError(f"{scope} export contains requirements without SHA-256 hashes")
-    if non_registry:
-        raise ValueError(f"{scope} export contains non-registry or non-exact requirements")
+    return requirements
+
+
+def _requirements_provenance(path: Path, scope: str) -> dict[str, Any]:
+    requirements = _locked_requirements(path, scope)
     return {
         "scope": scope,
         "sha256": _sha256(path),
@@ -2945,46 +3268,20 @@ def _requirements_provenance(path: Path, scope: str) -> dict[str, Any]:
 
 
 def _normalized_requirement_names(path: Path) -> set[str]:
-    logical_lines = _read_text(path).replace("\\\n", " ").splitlines()
-    names: set[str] = set()
-    for line in logical_lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", "--")):
-            continue
-        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:==|@|[<>=!~;])", stripped)
-        if match is None:
-            raise ValueError(f"Unable to identify exported requirement: {stripped}")
-        names.add(re.sub(r"[-_.]+", "-", match.group(1)).lower())
-    if not names:
-        raise ValueError("Locked export did not contain any package names")
-    return names
+    return {package for package, _ in _locked_requirements(path, "Locked")}
 
 
 def _normalized_requirement_versions(path: Path) -> dict[str, str]:
-    logical_lines = _read_text(path).replace("\\\n", " ").splitlines()
     versions: dict[str, str] = {}
-    for line in logical_lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", "--")):
-            continue
-        match = re.match(
-            r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)",
-            stripped,
-        )
-        if match is None:
-            raise ValueError(f"Unable to identify exact locked version: {stripped}")
-        package = re.sub(r"[-_.]+", "-", match.group(1)).lower()
-        version = match.group(2)
-        if package in versions and versions[package] != version:
+    for package, version in _locked_requirements(path, "Locked"):
+        if versions.setdefault(package, version) != version:
             raise ValueError(f"Conflicting locked versions for {package}")
-        versions[package] = version
-    if not versions:
-        raise ValueError("Locked export did not contain any exact package versions")
     return versions
 
 
 def _package_scope_inventory_check(
     repo: Path,
+    interpreter: str,
     *,
     subprocess_env: dict[str, str] | None = None,
 ) -> tuple[
@@ -3034,6 +3331,8 @@ def _package_scope_inventory_check(
                         "--no-header",
                         "--output-file",
                         str(locked_export_path),
+                        "--python",
+                        interpreter,
                     ],
                     cwd=repo,
                     env=subprocess_env,
@@ -3070,6 +3369,8 @@ def _package_scope_inventory_check(
                         "--generate-hashes",
                         "--output-file",
                         str(resolved_scope_path),
+                        "--python",
+                        interpreter,
                     ],
                     cwd=repo,
                     env=subprocess_env,
@@ -3470,7 +3771,6 @@ def _isolated_build_backend_checks(
                     "sync",
                     "--python",
                     str(environment_python),
-                    "--strict",
                     "--require-hashes",
                     "--only-binary",
                     ":all:",
@@ -3671,18 +3971,32 @@ def _installed_checks_in_environment(
     mcp_server = scripts_dir / ("fork-ops-mcp.exe" if os.name == "nt" else "fork-ops-mcp")
     python_minor = _python_minor(interpreter)
     container_image = PYTHON_CONTAINER_IMAGES.get(python_minor)
-    site_packages = environment / "lib" / f"python{python_minor}" / "site-packages"
     runtime_requirements = environment.parent / "runtime-requirements.txt"
-    checks = [
-        _run_command(
-            "clean_environment",
-            ["installed_wheel"],
-            ["installed.clean_environment"],
-            ["uv", "venv", "--python", interpreter, str(environment)],
-            cwd=repo,
-            env=subprocess_env,
-        )
-    ]
+    installed_requirements = environment.parent / "installed-requirements.txt"
+    if release_container:
+        # The container boundary creates no virtual environment on the host. Host uv
+        # is pointed only at the trusted interpreter and fills a new, empty private
+        # directory in one call. That call omits `--strict`, which would make uv read
+        # the filled directory back as an environment; the container's dependency
+        # check covers it. Afterwards host uv is not given the directory again, and
+        # no host process runs a program from it or names an interpreter inside it.
+        # The host mounts it read-only into the container, where its files load.
+        site_packages = environment
+        sync_location = ["--python", interpreter, "--target", str(site_packages)]
+        checks = [_private_install_location_check(site_packages)]
+    else:
+        site_packages = environment / "lib" / f"python{python_minor}" / "site-packages"
+        sync_location = ["--python", str(environment_python), "--strict"]
+        checks = [
+            _run_command(
+                "clean_environment",
+                ["installed_wheel"],
+                ["installed.clean_environment"],
+                ["uv", "venv", "--python", interpreter, str(environment)],
+                cwd=repo,
+                env=subprocess_env,
+            )
+        ]
     constraints_check = _run_command(
         "runtime_constraints",
         ["runtime_dependency_lock"],
@@ -3728,7 +4042,31 @@ def _installed_checks_in_environment(
                 "hash_policy": exported["hash_policy"],
             }
     checks.append(constraints_check)
-    if constraints_check["status"] == "passed" and checks[0]["status"] == "passed":
+    sync_requirements = runtime_requirements
+    wheel_sha256 = ""
+    wheel_pin_error = ""
+    sync_ready = constraints_check["status"] == "passed" and checks[0]["status"] == "passed"
+    if sync_ready and release_container:
+        # One sync installs the locked dependencies and the candidate wheel, so host
+        # uv never works on a directory that already holds candidate files.
+        try:
+            wheel_sha256 = _write_installed_requirements(
+                runtime_requirements,
+                wheels[0],
+                installed_requirements,
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            wheel_pin_error = str(exc)
+        sync_requirements = installed_requirements
+    if wheel_pin_error:
+        sync_check = _blocked_check(
+            "sync_runtime_dependencies",
+            ["runtime_dependency_lock"],
+            ["runtime.sync_exact_hashed_graph"],
+            "Runtime sync was not executed because the wheel could not be pinned: "
+            + wheel_pin_error,
+        )
+    elif sync_ready:
         sync_check = _run_command(
             "sync_runtime_dependencies",
             ["runtime_dependency_lock"],
@@ -3737,13 +4075,11 @@ def _installed_checks_in_environment(
                 "uv",
                 "pip",
                 "sync",
-                "--python",
-                str(environment_python),
-                "--strict",
+                *sync_location,
                 "--require-hashes",
                 "--only-binary",
                 ":all:",
-                str(runtime_requirements),
+                str(sync_requirements),
             ],
             cwd=repo,
             env=subprocess_env,
@@ -3756,7 +4092,9 @@ def _installed_checks_in_environment(
             "Runtime sync was not executed because the environment or export failed.",
         )
     checks.append(sync_check)
-    if sync_check["status"] == "passed":
+    if release_container:
+        install_check = _wheel_installed_by_sync_check(sync_check, wheel_sha256)
+    elif sync_check["status"] == "passed":
         install_check = _run_command(
             "install_wheel",
             ["installed_wheel", "candidate_packaging"],
@@ -3785,29 +4123,37 @@ def _installed_checks_in_environment(
             "Wheel installation was not executed because runtime sync failed.",
         )
     checks.append(install_check)
-    dependency_check = (
-        _run_command(
-            "installed_dependency_check",
-            ["runtime_dependency_lock"],
-            ["runtime.installed_dependency_consistency"],
-            [
-                "uv",
-                "pip",
-                "check",
-                "--python",
-                str(environment_python),
-            ],
-            cwd=repo,
-            env=subprocess_env,
-        )
-        if install_check["status"] == "passed"
-        else _blocked_check(
+    if install_check["status"] != "passed":
+        dependency_check = _blocked_check(
             "installed_dependency_check",
             ["runtime_dependency_lock"],
             ["runtime.installed_dependency_consistency"],
             "Dependency check was not executed because wheel installation failed.",
         )
-    )
+    elif release_container and (container_image is None or os.name == "nt"):
+        dependency_check = _blocked_check(
+            "installed_dependency_check",
+            ["runtime_dependency_lock"],
+            ["runtime.installed_dependency_consistency"],
+            f"No digest-pinned Linux container is defined for Python {python_minor}.",
+        )
+    else:
+        dependency_check = _run_command(
+            "installed_dependency_check",
+            ["runtime_dependency_lock"],
+            ["runtime.installed_dependency_consistency"],
+            (
+                _installed_dependency_check_container_command(
+                    site_packages,
+                    container_image or "",
+                    python_minor,
+                )
+                if release_container
+                else ["uv", "pip", "check", "--python", str(environment_python)]
+            ),
+            cwd=repo,
+            env=subprocess_env,
+        )
     checks.append(dependency_check)
     if release_container and install_check["status"] == "passed":
         site_packages.mkdir(parents=True, exist_ok=True)
@@ -4033,6 +4379,115 @@ def _installed_checks_in_environment(
         else:
             check.setdefault("environment_policy", "explicit_minimal")
     return checks, runtime_provenance
+
+
+def _verifier_check(
+    check_id: str,
+    behavior_classes: list[str],
+    required_ids: list[str],
+) -> dict[str, Any]:
+    """Return a passed record for a step that the verifier performs without a command."""
+    return {
+        "id": check_id,
+        "behavior_classes": behavior_classes,
+        "required_ids": required_ids,
+        "status": "passed",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "command": [],
+        "stdout_tail": "",
+        "stderr_tail": "",
+        "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+        "timed_out": False,
+    }
+
+
+def _private_install_location_check(location: Path) -> dict[str, Any]:
+    """Create the empty private directory that receives the hosted installation."""
+    check = _verifier_check(
+        "clean_environment",
+        ["installed_wheel"],
+        ["installed.clean_environment"],
+    )
+    try:
+        # Creation fails when anything already has this name, so the directory is new.
+        location.mkdir()
+        location.chmod(0o755)
+    except OSError as exc:
+        check["status"] = "failed"
+        check["exit_code"] = 1
+        check["stderr_tail"] = f"Private install location could not be created: {exc}"
+    return check
+
+
+def _write_installed_requirements(
+    runtime_requirements: Path,
+    wheel: Path,
+    output: Path,
+) -> str:
+    """Write the locked runtime requirements plus the candidate wheel, pinned by its hash.
+
+    The wheel reference is a percent-encoded file URL that the verifier builds, so
+    nothing in the wheel's name is read as requirements syntax.
+    """
+    if "fork-ops" in _normalized_requirement_names(runtime_requirements):
+        raise ValueError("Runtime export already names the candidate distribution")
+    wheel_sha256 = _sha256(wheel)
+    locked = _read_text(runtime_requirements)
+    separator = "" if locked.endswith("\n") else "\n"
+    output.write_text(
+        f"{locked}{separator}fork-ops @ {wheel.resolve().as_uri()} --hash=sha256:{wheel_sha256}\n",
+        encoding="utf-8",
+    )
+    return wheel_sha256
+
+
+def _wheel_installed_by_sync_check(
+    sync_check: dict[str, Any],
+    wheel_sha256: str,
+) -> dict[str, Any]:
+    """Record the candidate wheel's installation, which the hosted runtime sync performs.
+
+    That sync installs exactly the listed requirements and resolves nothing.
+    """
+    if sync_check["status"] != "passed":
+        return _blocked_check(
+            "install_wheel",
+            ["installed_wheel", "candidate_packaging"],
+            ["installed.wheel_no_dependency_resolution"],
+            "The wheel was not installed because the runtime sync that carries it failed.",
+        )
+    check = _verifier_check(
+        "install_wheel",
+        ["installed_wheel", "candidate_packaging"],
+        ["installed.wheel_no_dependency_resolution"],
+    )
+    check["installed_by"] = "sync_runtime_dependencies"
+    check["wheel_sha256"] = wheel_sha256
+    return check
+
+
+def _installed_dependency_check_container_command(
+    site_packages: Path,
+    image: str,
+    python_minor: str,
+) -> list[str]:
+    """Check the installation with trusted uv and the image's interpreter, off the host."""
+    return [
+        *_candidate_container_base(),
+        "--env=UV_NO_CONFIG=1",
+        "--env=UV_PYTHON_DOWNLOADS=never",
+        "--mount=type=bind,"
+        f"src={site_packages},"
+        f"dst=/usr/local/lib/python{python_minor}/site-packages,readonly",
+        f"--mount=type=bind,src={_trusted_uv_executable()},dst=/opt/fork-ops/uv,readonly",
+        image,
+        "/opt/fork-ops/uv",
+        "pip",
+        "check",
+        "--python",
+        "/usr/local/bin/python",
+    ]
 
 
 def _container_command(
@@ -5155,6 +5610,9 @@ def main(argv: list[str] | None = None) -> int:
             excluded_paths.append(args.release_preflight_evidence.resolve())
         lock_bytes = _read_bytes(candidate_repo / "uv.lock")
         identity["lock_sha256"] = hashlib.sha256(lock_bytes).hexdigest()
+        # Every mode that runs uv on the candidate hands it this lock, so the
+        # lock's text is checked before any of them starts.
+        _validate_lock_text(lock_bytes)
         execution_repo, identity["source_snapshot_sha256"] = resources.enter_context(
             _verified_execution_snapshot(
                 repo,
