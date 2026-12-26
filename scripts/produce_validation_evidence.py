@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import platform
@@ -1277,6 +1278,15 @@ def _prepare_source_candidate_container(
                 env=subprocess_env,
             ),
         ]
+        export_check = parts[1]
+        if export_check["status"] == "passed":
+            # Host uv reads this export next, so it must hold only hashed requirements.
+            try:
+                _requirements_provenance(requirements, "source_candidate_isolation")
+            except (OSError, UnicodeError, ValueError) as exc:
+                export_check["status"] = "failed"
+                export_check["exit_code"] = 1
+                export_check["stderr_tail"] = str(exc)
         environment_python = environment / ("Scripts" if os.name == "nt" else "bin") / (
             "python.exe" if os.name == "nt" else "python"
         )
@@ -2405,8 +2415,21 @@ def _validate_closed_workspace_project(repo: Path) -> dict[str, object]:
     for relative in ("uv.toml", ".uv.toml"):
         if (repo / relative).exists():
             raise ValueError(f"Closed workspace rejects candidate uv config {relative}")
+    package_project = package.get("project")
+    # uv reads a member's metadata without building it only when these are literal.
+    if (
+        not isinstance(package_project, dict)
+        or not isinstance(package_project.get("name"), str)
+        or not package_project["name"]
+        or not isinstance(package_project.get("version"), str)
+        or not package_project["version"]
+        or not isinstance(package_project.get("dependencies"), list)
+    ):
+        raise ValueError(
+            "Closed workspace package requires a literal name, version, and dependency list"
+        )
     dependencies: list[str] = []
-    for project in (root.get("project"), package.get("project")):
+    for project in (root.get("project"), package_project):
         if not isinstance(project, dict):
             raise ValueError("Closed workspace project metadata is malformed")
         if project.get("requires-python") != ">=3.11":
@@ -2803,8 +2826,12 @@ def _fresh_resolution_check(
             for relative in ("uv.toml", ".uv.toml"):
                 if (snapshot / relative).exists():
                     raise ValueError(f"Fresh resolver created forbidden config {relative}")
-            # Host uv reads the resolved lock next, so it gets the candidate lock's check.
-            _validate_lock_text(_read_bytes(snapshot / "uv.lock"))
+            # Host uv reads the resolved lock next, so it gets the candidate lock's check,
+            # in the form uv writes when it resolves with --no-sources.
+            _validate_lock_text(
+                _read_bytes(snapshot / "uv.lock"),
+                source_policy="registry-only",
+            )
             check["resolver"]["output_lock_sha256"] = _sha256(snapshot / "uv.lock")
         except (OSError, ValueError, RuntimeError) as exc:
             check["status"] = "failed"
@@ -2933,17 +2960,222 @@ def _fresh_source_checks(
 
 _LOCK_HASH = re.compile(r"sha256:[0-9a-f]{64}")
 _LOCK_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_LOCK_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+_LOCK_VERSION = re.compile(r"[0-9][0-9A-Za-z.!+]*")
+_LOCK_MARKER = re.compile(r"(?:[a-z_.<>=!~() ]|'[A-Za-z0-9_.*+-]*')+")
+_LOCK_FILE_URL = re.compile(r"https://files\.pythonhosted\.org/packages/[A-Za-z0-9._/%+-]+")
+_LOCK_REGISTRY_SOURCE = {"registry": "https://pypi.org/simple"}
+_LOCK_WORKSPACE_SOURCES = {
+    "fork-ops": {"editable": "plugins/fork-ops"},
+    "fork-ops-workspace": {"virtual": "."},
+}
+_LOCK_TOP_LEVEL_KEYS = frozenset(
+    {"version", "revision", "requires-python", "resolution-markers", "manifest", "package"}
+)
+_LOCK_DEPENDENCY_KEYS = frozenset({"name", "version", "source", "marker", "extra"})
+_LOCK_REGISTRY_PACKAGE_KEYS = frozenset(
+    {
+        "name",
+        "version",
+        "source",
+        "resolution-markers",
+        "dependencies",
+        "optional-dependencies",
+        "sdist",
+        "wheels",
+    }
+)
+_LOCK_WORKSPACE_PACKAGE_KEYS = frozenset(
+    {
+        "name",
+        "version",
+        "source",
+        "default-groups",
+        "dependencies",
+        "optional-dependencies",
+        "dev-dependencies",
+        "metadata",
+    }
+)
+_LOCK_FILE_KEYS = frozenset({"url", "hash", "size", "upload-time"})
+_LOCK_METADATA_KEYS = frozenset({"requires-dist", "requires-dev", "provides-extras"})
+_LOCK_REQUIREMENT_KEYS = frozenset({"name", "specifier", "marker", "extras"})
+_LOCK_ROOT_REQUIREMENT_ON_MEMBER = ("fork-ops-workspace", "requires-dist", "fork-ops")
 _EXPORT_HASH_OPTION = re.compile(r"--hash=sha256:[0-9a-f]{64}")
 _EXPORT_REQUIREMENT = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)")
 
 
-def _validate_lock_text(lock_bytes: bytes) -> None:
-    """Refuse lock text that could reach host uv as anything but hashed requirements.
+def _lock_table(value: object, allowed: frozenset[str] | None, where: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"uv.lock holds a {where} that is not a table")
+    if allowed is not None:
+        unsupported = sorted(set(value) - allowed)
+        if unsupported:
+            raise ValueError(f"uv.lock holds an unsupported {where} key: {unsupported[0]}")
+    return value
 
-    Host uv exports requirements from this lock and reads them again. A lock is
-    accepted only when every hash is a plain SHA-256 digest and no key or string
-    holds a control character or a line break.
+
+def _lock_list(value: object, where: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise ValueError(f"uv.lock holds a {where} that is not a list")
+    return value
+
+
+def _lock_name(value: object) -> str:
+    if not isinstance(value, str) or _LOCK_NAME.fullmatch(value) is None:
+        raise ValueError("uv.lock holds a name that is not a plain package name")
+    return re.sub(r"[-_.]+", "-", value).lower()
+
+
+def _lock_version(value: object) -> None:
+    if not isinstance(value, str) or _LOCK_VERSION.fullmatch(value) is None:
+        raise ValueError("uv.lock holds a package version that is not a plain version")
+
+
+def _lock_marker(value: object) -> None:
+    if not isinstance(value, str) or _LOCK_MARKER.fullmatch(value) is None:
+        raise ValueError("uv.lock holds a marker with unsupported text")
+
+
+def _validate_lock_dependency_entries(package: dict[str, Any]) -> None:
+    entry_lists = [_lock_list(package.get("dependencies", []), "dependency list")]
+    for key in ("optional-dependencies", "dev-dependencies"):
+        for group, entries in _lock_table(package.get(key, {}), None, key).items():
+            _lock_name(group)
+            entry_lists.append(_lock_list(entries, "dependency list"))
+    for entry in itertools.chain.from_iterable(entry_lists):
+        _lock_name(_lock_table(entry, _LOCK_DEPENDENCY_KEYS, "dependency entry").get("name"))
+        if "version" in entry:
+            _lock_version(entry["version"])
+        # uv writes a source here only to tell two locked versions of one package apart.
+        if "source" in entry and entry["source"] != _LOCK_REGISTRY_SOURCE:
+            raise ValueError("uv.lock names a dependency source other than the PyPI registry")
+        if "marker" in entry:
+            _lock_marker(entry["marker"])
+        for extra in _lock_list(entry.get("extra", []), "dependency extra list"):
+            _lock_name(extra)
+
+
+def _validate_lock_registry_files(package: dict[str, Any]) -> None:
+    files = list(_lock_list(package.get("wheels", []), "wheel list"))
+    if "sdist" in package:
+        files.append(package["sdist"])
+    if not files:
+        raise ValueError("uv.lock holds a registry package without a hashed file")
+    for file in files:
+        _lock_table(file, _LOCK_FILE_KEYS, "file entry")
+        url = file.get("url")
+        if not isinstance(url, str) or _LOCK_FILE_URL.fullmatch(url) is None:
+            raise ValueError("uv.lock names a file outside the PyPI file host")
+        if "hash" not in file:
+            raise ValueError("uv.lock holds a registry file without a hash")
+        if type(file.get("size", 0)) is not int or not isinstance(file.get("upload-time", ""), str):
+            raise ValueError("uv.lock holds a file entry with an unsupported size or upload time")
+
+
+def _validate_lock_workspace_metadata(
+    package: dict[str, Any],
+    package_name: str,
+    source_policy: SourcePolicy,
+) -> None:
+    metadata = _lock_table(package.get("metadata", {}), _LOCK_METADATA_KEYS, "metadata")
+    for extra in _lock_list(metadata.get("provides-extras", []), "extra list"):
+        _lock_name(extra)
+    for group in _lock_list(package.get("default-groups", []), "default group list"):
+        _lock_name(group)
+    requirement_lists = [("requires-dist", metadata.get("requires-dist", []))]
+    requires_dev = _lock_table(metadata.get("requires-dev", {}), None, "requires-dev")
+    for group, entries in requires_dev.items():
+        _lock_name(group)
+        requirement_lists.append(("requires-dev", entries))
+    for list_name, entries in requirement_lists:
+        for entry in _lock_list(entries, "requirement list"):
+            name = _lock_name(_lock_table(entry, None, "requirement entry").get("name"))
+            location: dict[str, str] = {}
+            # With workspace sources on, uv records where the root's requirement on the
+            # member comes from. A lock resolved with --no-sources records no location.
+            if (
+                source_policy == "closed-workspace"
+                and (package_name, list_name, name) == _LOCK_ROOT_REQUIREMENT_ON_MEMBER
+                and "editable" in entry
+            ):
+                location = {"editable": "plugins/fork-ops"}
+            extra_keys = {key: entry[key] for key in entry if key not in _LOCK_REQUIREMENT_KEYS}
+            if extra_keys != location:
+                raise ValueError(
+                    "uv.lock holds a requirement entry that names a location "
+                    f"or holds an unsupported key: {sorted(extra_keys)[0]}"
+                )
+            if not isinstance(entry.get("specifier", ""), str):
+                raise ValueError("uv.lock holds a requirement specifier that is not a string")
+            if "marker" in entry:
+                _lock_marker(entry["marker"])
+            for extra in _lock_list(entry.get("extras", []), "requirement extra list"):
+                _lock_name(extra)
+
+
+def _validate_lock_locations(document: dict[str, Any], source_policy: SourcePolicy) -> None:
+    """Accept only the tables, keys, and locations uv writes for this workspace."""
+    _lock_table(document, _LOCK_TOP_LEVEL_KEYS, "top-level")
+    for key in ("version", "revision"):
+        if type(document.get(key, 0)) is not int:
+            raise ValueError(f"uv.lock holds a {key} that is not a whole number")
+    if not isinstance(document.get("requires-python", ""), str):
+        raise ValueError("uv.lock holds a requires-python value that is not a string")
+    for marker in _lock_list(document.get("resolution-markers", []), "resolution marker list"):
+        _lock_marker(marker)
+    manifest = _lock_table(document.get("manifest", {}), frozenset({"members"}), "manifest")
+    for member in _lock_list(manifest.get("members", []), "manifest member list"):
+        if member not in _LOCK_WORKSPACE_SOURCES:
+            raise ValueError("uv.lock manifest names a member outside this workspace")
+    workspace_packages: set[str] = set()
+    for package in _lock_list(document.get("package", []), "package list"):
+        name = _lock_name(_lock_table(package, None, "package").get("name"))
+        workspace_source = _LOCK_WORKSPACE_SOURCES.get(name)
+        if workspace_source is None:
+            _lock_table(package, _LOCK_REGISTRY_PACKAGE_KEYS, "registry package")
+            if package.get("source") != _LOCK_REGISTRY_SOURCE:
+                raise ValueError(
+                    f"uv.lock names a package source other than the PyPI registry: {name}"
+                )
+            _lock_version(package.get("version"))
+            for marker in _lock_list(package.get("resolution-markers", []), "marker list"):
+                _lock_marker(marker)
+            _validate_lock_registry_files(package)
+        else:
+            _lock_table(package, _LOCK_WORKSPACE_PACKAGE_KEYS, "workspace package")
+            if name in workspace_packages:
+                raise ValueError(f"uv.lock lists a workspace package more than once: {name}")
+            workspace_packages.add(name)
+            if package.get("source") != workspace_source:
+                raise ValueError(
+                    f"uv.lock names a workspace package source other than its own: {name}"
+                )
+            if "version" in package:
+                _lock_version(package["version"])
+            _validate_lock_workspace_metadata(package, name, source_policy)
+        _validate_lock_dependency_entries(package)
+
+
+def _validate_lock_text(
+    lock_bytes: bytes,
+    *,
+    source_policy: SourcePolicy = "closed-workspace",
+) -> None:
+    """Refuse lock text that could give host uv anything but hashed registry requirements.
+
+    Host uv reads this lock, exports requirements from it, and reads those again.
+    A lock is accepted only when every hash is a plain SHA-256 digest, no key or
+    string holds a control character or a line break, and it holds only the
+    tables and keys uv writes for this workspace. The only locations it may name
+    are the PyPI registry, files on the PyPI file host, the member as the
+    editable tree plugins/fork-ops, and the workspace root as a virtual project.
+    The source policy says which form the workspace root's requirement on the
+    member takes: with a location when workspace sources are on, without one in
+    a lock resolved with --no-sources.
     """
+    if source_policy not in ("closed-workspace", "registry-only"):
+        raise ValueError(f"Unsupported validation source policy: {source_policy}")
     try:
         document = tomllib.loads(lock_bytes.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -2962,6 +3194,7 @@ def _validate_lock_text(lock_bytes: bytes) -> None:
             pending.extend((key, item) for item in value)
         elif isinstance(value, str) and _LOCK_CONTROL_CHARACTER.search(value):
             raise ValueError("uv.lock holds a control character in a string")
+    _validate_lock_locations(document, source_policy)
 
 
 def _locked_requirements(path: Path, scope: str) -> list[tuple[str, str]]:

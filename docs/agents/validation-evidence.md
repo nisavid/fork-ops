@@ -145,7 +145,9 @@ or access to the trusted verifier and final evidence paths.
 Locked source, build, and installed preparation first validate a closed project
 policy: the only permitted uv source is the exact `fork-ops` workspace member,
 workspace membership is fixed, candidate uv configuration and direct sources
-are forbidden, and build metadata is static and pinned. Those commands then
+are forbidden, and build metadata is static and pinned: the package's
+`[project]` table must state its name and version as strings and its
+dependencies as a list, with no dynamic fields. Those commands then
 honor that validated workspace mapping while retaining the fixed index,
 disabled keyring, no-config, no-download, and minimal-environment controls.
 Dependency constraints and audits retain no-build; the local-observational
@@ -155,16 +157,32 @@ hashed build requirements pass. Fresh resolution and provider audit remain expli
 workspace-enabled lock identity.
 
 Before any uv command reads the candidate's `uv.lock`, the verifier checks the
-lock's text. It must be valid TOML in which every hash is a plain SHA-256
-digest and no key or string holds a control character or a line break; any
-other lock fails the run before uv is given the candidate. A freshly resolved
-lock gets the same check before host uv reads it. The verifier also reads
-strictly the hash-locked requirements that the scope inventory, the build
-lane, and the installed lane export from the lock: that text may hold only
-comment lines and exact requirements whose every option is a SHA-256 hash, and
-anything else, such as an option line, fails the check instead of being
-skipped. Both checks serve one purpose: host uv is handed only exact, hashed
-requirements derived from a lock.
+lock's text. It must be valid TOML that holds only the tables and keys uv
+writes for this workspace, in which every hash is a plain SHA-256 digest and
+no key or string holds a control character or a line break. The only
+locations it may name are:
+
+- the PyPI registry `https://pypi.org/simple` as a package source;
+- files under `https://files.pythonhosted.org/packages/` as wheels and source
+  distributions;
+- the `fork-ops` member as the editable tree `plugins/fork-ops`;
+- the workspace root as the virtual project `.`.
+
+Every registry package must hold a version and at least one hashed file, and
+marker text may hold only marker names, operators, and quoted values without
+spaces. Any other lock fails the run before uv is given the candidate. A
+freshly resolved lock gets the same check before host uv reads it, in the form
+uv writes with `--no-sources`: there the workspace root's requirement on the
+member records no location. A lock that holds a key the verifier does not
+know, such as one a newer uv adds, is refused until the verifier on the base
+branch accepts that key.
+
+The verifier also reads strictly the hash-locked requirements that the scope
+inventory and the source, build, and installed lanes export from the lock:
+that text may hold only comment lines and exact requirements whose every
+option is a SHA-256 hash, and anything else, such as an option line, fails the
+check instead of being skipped. Both checks serve one purpose: host uv is
+handed only exact, hashed requirements derived from a lock.
 
 Under `--execution-boundary container`, no host process runs, or points uv
 at, an interpreter or environment in a tree that already holds

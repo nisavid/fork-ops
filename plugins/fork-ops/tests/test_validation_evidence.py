@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import itertools
 import json
 import os
 import re
@@ -822,9 +823,11 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 'name = "anyio"\nversion = "4.0.0"\n'
                 'source = { registry = "https://pypi.org/simple" }\n'
                 f'dependencies = [{{ name = "idna", marker = "{marker}" }}]\n'
-                f'sdist = {{ url = "https://example.invalid/a.tar.gz", hash = {hash_value} }}\n'
-                f'wheels = [{{ url = "https://example.invalid/a.whl", hash = "sha256:{digest}" }}]'
-                "\n"
+                'sdist = { url = "https://files.pythonhosted.org/packages/aa/anyio-4.0.0.tar.gz", '
+                f"hash = {hash_value} }}\n"
+                'wheels = [{ url = "https://files.pythonhosted.org/packages/bb/anyio-4.0.0-py3-none-any.whl"'
+                ", "
+                f'hash = "sha256:{digest}" }}]\n'
             ).encode()
 
         validate_lock_text((REPOSITORY_ROOT / "uv.lock").read_bytes())
@@ -862,13 +865,648 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not valid TOML"):
             validate_lock_text(b"version = 1\n# \xff\n")
 
+    @staticmethod
+    def _closed_lock_text() -> str:
+        files = "https://files.pythonhosted.org/packages"
+        stamp = 'size = 1, upload-time = "2026-01-01T00:00:00Z"'
+        sdist = f'url = "{files}/aa/anyio-4.0.0.tar.gz", hash = "sha256:{"1" * 64}", {stamp}'
+        wheel = f'url = "{files}/bb/anyio-4.0.0-py3-none-any.whl", hash = "sha256:{"2" * 64}"'
+        wheel = f"{wheel}, {stamp}"
+        root_requirement = '{ name = "fork-ops", extras = ["mcp"], editable = "plugins/fork-ops" }'
+        return textwrap.dedent(
+            f"""\
+            version = 1
+            revision = 3
+            requires-python = ">=3.11"
+            resolution-markers = [
+                "python_full_version >= '3.12'",
+                "python_full_version < '3.12'",
+            ]
+
+            [manifest]
+            members = [
+                "fork-ops",
+                "fork-ops-workspace",
+            ]
+
+            [[package]]
+            name = "anyio"
+            version = "4.0.0"
+            source = {{ registry = "https://pypi.org/simple" }}
+            dependencies = [
+                {{ name = "idna", marker = "sys_platform != 'win32'" }},
+            ]
+            sdist = {{ {sdist} }}
+            wheels = [
+                {{ {wheel} }},
+            ]
+
+            [[package]]
+            name = "idna"
+            version = "3.0"
+            source = {{ registry = "https://pypi.org/simple" }}
+            wheels = [
+                {{ url = "{files}/cc/idna-3.0-py3-none-any.whl", hash = "sha256:{"3" * 64}" }},
+            ]
+
+            [[package]]
+            name = "fork-ops"
+            version = "0.1.0"
+            source = {{ editable = "plugins/fork-ops" }}
+            dependencies = [
+                {{ name = "anyio" }},
+            ]
+
+            [package.optional-dependencies]
+            mcp = [
+                {{ name = "idna" }},
+            ]
+
+            [package.dev-dependencies]
+            test = [
+                {{ name = "idna" }},
+            ]
+
+            [package.metadata]
+            requires-dist = [
+                {{ name = "anyio", specifier = ">=4" }},
+                {{ name = "idna", marker = "extra == 'mcp'", specifier = ">=3" }},
+            ]
+            provides-extras = ["mcp"]
+
+            [package.metadata.requires-dev]
+            test = [{{ name = "idna", specifier = ">=3" }}]
+
+            [[package]]
+            name = "fork-ops-workspace"
+            version = "0.1.0"
+            source = {{ virtual = "." }}
+            default-groups = ["test"]
+            dependencies = [
+                {{ name = "fork-ops", extra = ["mcp"] }},
+            ]
+
+            [package.metadata]
+            requires-dist = [{root_requirement}]
+            """
+        )
+
+    def test_lock_text_names_only_the_registry_and_the_workspace(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        validate_lock_text = namespace["_validate_lock_text"]
+        base = self._closed_lock_text()
+        files = "https://files.pythonhosted.org/packages"
+        registry = '{ registry = "https://pypi.org/simple" }'
+        anyio_source = f'name = "anyio"\nversion = "4.0.0"\nsource = {registry}\n'
+        wheel_url = f'url = "{files}/bb/anyio-4.0.0-py3-none-any.whl"'
+        sdist_url = f'url = "{files}/aa/anyio-4.0.0.tar.gz"'
+        stamp = 'size = 1, upload-time = "2026-01-01T00:00:00Z"'
+        wheel_line = f'    {{ {wheel_url}, hash = "sha256:{"2" * 64}", {stamp} }},\n'
+        sdist_line = f'sdist = {{ {sdist_url}, hash = "sha256:{"1" * 64}", {stamp} }}\n'
+        edge = '    { name = "anyio" },\n'
+        requirement = '    { name = "anyio", specifier = ">=4" },\n'
+        root_requirement = '{ name = "fork-ops", extras = ["mcp"], editable = "plugins/fork-ops" }'
+        manifest = '[manifest]\nmembers = [\n    "fork-ops",\n    "fork-ops-workspace",\n]\n'
+        fresh = base.replace(root_requirement, '{ name = "fork-ops", extras = ["mcp"] }')
+        forked = base.replace(
+            edge,
+            f'    {{ name = "anyio", version = "4.0.0", source = {registry}, '
+            "marker = \"python_full_version < '3.12'\" },\n",
+        ).replace(
+            anyio_source,
+            anyio_source + "resolution-markers = [\n    \"python_full_version < '3.12'\",\n]\n",
+        )
+
+        validate_lock_text((REPOSITORY_ROOT / "uv.lock").read_bytes())
+        validate_lock_text(base.encode())
+        validate_lock_text(base.encode(), source_policy="closed-workspace")
+        validate_lock_text(forked.encode())
+        validate_lock_text(fresh.encode(), source_policy="registry-only")
+        with self.assertRaisesRegex(ValueError, "location"):
+            validate_lock_text(base.encode(), source_policy="registry-only")
+        with self.assertRaisesRegex(ValueError, "location"):
+            validate_lock_text(
+                (REPOSITORY_ROOT / "uv.lock").read_bytes(), source_policy="registry-only"
+            )
+        with self.assertRaisesRegex(ValueError, "source policy"):
+            validate_lock_text(base.encode(), source_policy="other")
+
+        def source(value: str) -> tuple[str, str]:
+            return (anyio_source, f'name = "anyio"\nversion = "4.0.0"\nsource = {value}\n')
+
+        refused: dict[str, tuple[str, tuple[str, str]]] = {
+            # Package sources.
+            "another registry": (
+                "source",
+                source('{ registry = "https://example.invalid/simple" }'),
+            ),
+            "registry with a trailing slash": (
+                "source",
+                source('{ registry = "https://pypi.org/simple/" }'),
+            ),
+            "registry over http": ("source", source('{ registry = "http://pypi.org/simple" }')),
+            "registry with user info": (
+                "source",
+                source('{ registry = "https://x@pypi.org/simple" }'),
+            ),
+            "registry in other letter case": (
+                "source",
+                source('{ registry = "HTTPS://PYPI.ORG/simple" }'),
+            ),
+            "registry as a folder": ("source", source('{ registry = "local-index" }')),
+            "registry and a second key": (
+                "source",
+                source('{ registry = "https://pypi.org/simple", subdirectory = "tree" }'),
+            ),
+            "directory source": ("source", source('{ directory = "tree" }')),
+            "editable source": ("source", source('{ editable = "tree" }')),
+            "virtual source": ("source", source('{ virtual = "tree" }')),
+            "path source": ("source", source('{ path = "dists/anyio-4.0.0-py3-none-any.whl" }')),
+            "file URL source": (
+                "source",
+                source('{ url = "file:///tmp/anyio-4.0.0-py3-none-any.whl" }'),
+            ),
+            "https URL source": (
+                "source",
+                source('{ url = "https://example.invalid/anyio-4.0.0-py3-none-any.whl" }'),
+            ),
+            "git source": ("source", source('{ git = "https://example.invalid/anyio.git#0123" }')),
+            "source that is not a table": ("source", source('"https://pypi.org/simple"')),
+            "no source": ("source", (anyio_source, 'name = "anyio"\nversion = "4.0.0"\n')),
+            "member from the registry": (
+                "source",
+                ('source = { editable = "plugins/fork-ops" }', f"source = {registry}"),
+            ),
+            "member in another tree": (
+                "source",
+                ('source = { editable = "plugins/fork-ops" }', 'source = { editable = "tree" }'),
+            ),
+            "member as a directory": (
+                "source",
+                (
+                    'source = { editable = "plugins/fork-ops" }',
+                    'source = { directory = "plugins/fork-ops" }',
+                ),
+            ),
+            "member with a second key": (
+                "source",
+                (
+                    'source = { editable = "plugins/fork-ops" }',
+                    'source = { editable = "plugins/fork-ops", subdirectory = "tree" }',
+                ),
+            ),
+            "root in another tree": (
+                "source",
+                ('source = { virtual = "." }', 'source = { virtual = "tree" }'),
+            ),
+            "root as editable": (
+                "source",
+                ('source = { virtual = "." }', 'source = { editable = "." }'),
+            ),
+            "registry package with the member's source": (
+                "source",
+                source('{ editable = "plugins/fork-ops" }'),
+            ),
+            "second member entry": (
+                "more than once",
+                (
+                    '[[package]]\nname = "fork-ops-workspace"',
+                    '[[package]]\nname = "fork-ops"\nversion = "9"\n'
+                    'source = { editable = "plugins/fork-ops" }\n\n'
+                    '[[package]]\nname = "fork-ops-workspace"',
+                ),
+            ),
+            # Wheel and source distribution entries.
+            "wheel on another host": (
+                "file",
+                (wheel_url, 'url = "https://example.invalid/anyio-4.0.0-py3-none-any.whl"'),
+            ),
+            "wheel over http": ("file", (wheel_url, wheel_url.replace("https://", "http://"))),
+            "wheel with user info": (
+                "file",
+                (wheel_url, wheel_url.replace("https://", "https://x@")),
+            ),
+            "wheel on a look-alike host": (
+                "file",
+                (
+                    wheel_url,
+                    wheel_url.replace("pythonhosted.org", "pythonhosted.org.example.invalid"),
+                ),
+            ),
+            "wheel outside the packages folder": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/", "/other/")),
+            ),
+            "wheel with a query": ("file", (wheel_url, wheel_url[:-1] + '?x=1"')),
+            "wheel file URL": (
+                "file",
+                (wheel_url, 'url = "file:///tmp/anyio-4.0.0-py3-none-any.whl"'),
+            ),
+            "wheel path": ("key", (wheel_url, 'path = "dists/anyio-4.0.0-py3-none-any.whl"')),
+            "wheel filename": ("key", (wheel_url, 'filename = "anyio-4.0.0-py3-none-any.whl"')),
+            "wheel with url and path": ("key", (wheel_url, wheel_url + ', path = "dists/a.whl"')),
+            "wheel without a url": ("file", (wheel_url + ", ", "")),
+            "wheel without a hash": ("hash", (f', hash = "sha256:{"2" * 64}"', "")),
+            "wheel that is not a table": (
+                "file",
+                (wheel_line, f'    "{files}/bb/anyio-4.0.0-py3-none-any.whl",\n'),
+            ),
+            "sdist on another host": (
+                "file",
+                (sdist_url, 'url = "https://example.invalid/anyio-4.0.0.tar.gz"'),
+            ),
+            "sdist path": ("key", (sdist_url, 'path = "dists/anyio-4.0.0.tar.gz"')),
+            "sdist without a url": ("file", (sdist_url + ", ", "")),
+            "sdist without a hash": ("hash", (f', hash = "sha256:{"1" * 64}"', "")),
+            "registry package without files": (
+                "hash",
+                (sdist_line + "wheels = [\n" + wheel_line + "]\n", ""),
+            ),
+            "registry package without a version": (
+                "version",
+                ('name = "anyio"\nversion = "4.0.0"\n', 'name = "anyio"\n'),
+            ),
+            "version with an option": (
+                "version",
+                ('version = "4.0.0"', 'version = "4.0.0 --no-binary anyio"'),
+            ),
+            "version without a leading digit": ("version", ('version = "4.0.0"', 'version = "x"')),
+            "name with an option": (
+                "name",
+                ('name = "idna"\nversion', 'name = "idna --no-binary x"\nversion'),
+            ),
+            "files on a workspace package": (
+                "key",
+                ('source = { virtual = "." }\n', 'source = { virtual = "." }\n' + sdist_line),
+            ),
+            # Dependency entries.
+            "dependency from a directory": (
+                "source",
+                (edge, '    { name = "anyio", source = { directory = "tree" } },\n'),
+            ),
+            "dependency from an editable tree": (
+                "source",
+                (edge, '    { name = "anyio", source = { editable = "tree" } },\n'),
+            ),
+            "dependency from a URL": (
+                "source",
+                (edge, '    { name = "anyio", source = { url = "file:///tmp/a.whl" } },\n'),
+            ),
+            "dependency from another registry": (
+                "source",
+                (
+                    edge,
+                    '    { name = "anyio", source = { registry = "https://example.invalid/" } },\n',
+                ),
+            ),
+            "dependency on the member from a tree": (
+                "source",
+                (
+                    '{ name = "fork-ops", extra = ["mcp"] }',
+                    '{ name = "fork-ops", extra = ["mcp"], '
+                    'source = { editable = "plugins/fork-ops" } }',
+                ),
+            ),
+            "dependency with a path key": (
+                "key",
+                (edge, '    { name = "anyio", path = "tree" },\n'),
+            ),
+            "dependency with a url key": (
+                "key",
+                (edge, '    { name = "anyio", url = "file:///tmp/a.whl" },\n'),
+            ),
+            "group dependency from a directory": (
+                "source",
+                (
+                    'test = [\n    { name = "idna" },\n]',
+                    'test = [\n    { name = "idna", source = { directory = "tree" } },\n]',
+                ),
+            ),
+            "extra dependency from a directory": (
+                "source",
+                (
+                    'mcp = [\n    { name = "idna" },\n]',
+                    'mcp = [\n    { name = "idna", source = { directory = "tree" } },\n]',
+                ),
+            ),
+            "dependency that is not a table": (
+                "dependency",
+                (edge, '    "anyio @ file:///tmp/a.whl",\n'),
+            ),
+            # Metadata.
+            **{
+                f"member requirement with {key}": (
+                    "location",
+                    (
+                        requirement,
+                        f'    {{ name = "anyio", specifier = ">=4", {key} = "{value}" }},\n',
+                    ),
+                )
+                for key, value in {
+                    "editable": "tree",
+                    "directory": "tree",
+                    "path": "dists/anyio-4.0.0-py3-none-any.whl",
+                    "virtual": "tree",
+                    "url": "file:///tmp/anyio-4.0.0-py3-none-any.whl",
+                    "git": "https://example.invalid/anyio.git",
+                    "index": "https://example.invalid/simple",
+                    "subdirectory": "tree",
+                }.items()
+            },
+            "member requirement on itself from its folder": (
+                "location",
+                (requirement, '    { name = "fork-ops", editable = "plugins/fork-ops" },\n'),
+            ),
+            "group requirement with a directory": (
+                "location",
+                (
+                    'test = [{ name = "idna", specifier = ">=3" }]',
+                    'test = [{ name = "idna", directory = "tree" }]',
+                ),
+            ),
+            "root requirement in another tree": (
+                "location",
+                (root_requirement, '{ name = "fork-ops", extras = ["mcp"], editable = "tree" }'),
+            ),
+            "root requirement as a directory": (
+                "location",
+                (
+                    root_requirement,
+                    '{ name = "fork-ops", extras = ["mcp"], directory = "plugins/fork-ops" }',
+                ),
+            ),
+            "root requirement with a second location": (
+                "location",
+                (
+                    root_requirement,
+                    '{ name = "fork-ops", extras = ["mcp"], editable = "plugins/fork-ops", '
+                    'url = "file:///tmp/t" }',
+                ),
+            ),
+            "root requirement on another package from the member's folder": (
+                "location",
+                (root_requirement, '{ name = "anyio", editable = "plugins/fork-ops" }'),
+            ),
+            "requirement that is not a table": (
+                "requirement",
+                (requirement, '    "anyio @ file:///tmp/a.whl",\n'),
+            ),
+            "metadata on a registry package": (
+                "key",
+                (
+                    '[[package]]\nname = "fork-ops"\n',
+                    '[package.metadata]\nrequires-dist = [{ name = "x", directory = "tree" }]\n\n'
+                    '[[package]]\nname = "fork-ops"\n',
+                ),
+            ),
+            "unknown metadata key": (
+                "key",
+                ('provides-extras = ["mcp"]', 'find-links = ["dists"]'),
+            ),
+            # The manifest and everything else.
+            **{
+                f"manifest {key}": (
+                    "key",
+                    (manifest, manifest + f'{key} = [{{ name = "x", directory = "tree" }}]\n'),
+                )
+                for key in (
+                    "requirements",
+                    "constraints",
+                    "overrides",
+                    "build-constraints",
+                    "excludes",
+                )
+            },
+            "manifest dependency groups": (
+                "key",
+                (
+                    manifest,
+                    manifest
+                    + '\n[manifest.dependency-groups]\nx = [{ name = "x", directory = "tree" }]\n',
+                ),
+            ),
+            "manifest dependency metadata": (
+                "key",
+                (
+                    manifest,
+                    manifest
+                    + '\n[[manifest.dependency-metadata]]\nname = "anyio"\nrequires-dist = ["x @ file:///t"]\n',
+                ),
+            ),
+            "manifest with a third member": (
+                "member",
+                ('    "fork-ops-workspace",\n]', '    "fork-ops-workspace",\n    "other",\n]'),
+            ),
+            "options table": (
+                "key",
+                (manifest, '[options]\nexclude-newer = "2020-01-01T00:00:00Z"\n\n' + manifest),
+            ),
+            "unknown top-level key": (
+                "key",
+                ("revision = 3\n", 'revision = 3\nfind-links = ["dists"]\n'),
+            ),
+            "unknown top-level table": (
+                "key",
+                (manifest, '[[index]]\nurl = "https://example.invalid/simple"\n\n' + manifest),
+            ),
+            "conflicts": (
+                "key",
+                (
+                    "revision = 3\n",
+                    'revision = 3\nconflicts = [[{ package = "fork-ops", extra = "mcp" }]]\n',
+                ),
+            ),
+            "unknown package key": ("key", (anyio_source, anyio_source + 'path = "tree"\n')),
+            # Marker text reaches exported requirement lines as it is.
+            "marker with an option": (
+                "marker",
+                ("sys_platform != 'win32'", "sys_platform != 'a --no-binary :all: b'"),
+            ),
+            "marker with a number sign": (
+                "marker",
+                ("sys_platform != 'win32'", "sys_platform != 'a #b'"),
+            ),
+            "marker with a backslash": (
+                "marker",
+                ("sys_platform != 'win32'", "sys_platform != 'a\\\\\\\\'"),
+            ),
+            "marker with a double-quoted value": (
+                "marker",
+                ("sys_platform != 'win32'", 'sys_platform != \\"a\'b\\"'),
+            ),
+            "marker with a space in a value": (
+                "marker",
+                ("sys_platform != 'win32'", "sys_platform != 'a b'"),
+            ),
+            "resolution marker with an option": (
+                "marker",
+                (
+                    "\"python_full_version < '3.12'\",\n]",
+                    "\"python_full_version < '3.12' --no-binary\",\n]",
+                ),
+            ),
+            "requirement marker with an option": (
+                "marker",
+                ("extra == 'mcp'", "extra == 'a --no-binary :all: b'"),
+            ),
+        }
+        with self.assertRaisesRegex(ValueError, "package"):
+            validate_lock_text(b'version = 1\npackage = ["idna"]\n')
+        with self.assertRaisesRegex(ValueError, "package list"):
+            validate_lock_text(b'version = 1\n[package]\nname = "idna"\n')
+        for label, (reason, (old, new)) in refused.items():
+            with self.subTest(lock=label):
+                self.assertEqual(base.count(old), 1, old)
+                altered = base.replace(old, new)
+                tomllib.loads(altered)
+                with self.assertRaisesRegex(ValueError, reason):
+                    validate_lock_text(altered.encode())
+                # The same alteration of a lock resolved with --no-sources.
+                altered_fresh = altered.replace(
+                    root_requirement, '{ name = "fork-ops", extras = ["mcp"] }'
+                )
+                if altered_fresh != fresh:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        validate_lock_text(altered_fresh.encode(), source_policy="registry-only")
+
+    def test_closed_workspace_package_needs_a_literal_name_version_and_dependency_list(
+        self,
+    ) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        validate_closed_workspace_project = namespace["_validate_closed_workspace_project"]
+        package_text = (REPOSITORY_ROOT / "plugins" / "fork-ops" / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+        dependencies = 'dependencies = [\n  "jsonschema>=4.20",\n  "pyyaml>=6.0.2,<7"\n]\n'
+        poetry = '\n[tool.poetry]\nname = "fork-ops"\nversion = "0.1.0"\n'
+        refused = {
+            "no name": ('name = "fork-ops"\n', ""),
+            "name that is not a string": ('name = "fork-ops"\n', "name = 1\n"),
+            "empty name": ('name = "fork-ops"\n', 'name = ""\n'),
+            "no version": ('version = "0.1.0"\n', ""),
+            "version that is not a string": ('version = "0.1.0"\n', "version = 0.1\n"),
+            "empty version": ('version = "0.1.0"\n', 'version = ""\n'),
+            "no dependencies": (dependencies, ""),
+            "no dependencies, with another tool's table": (dependencies, ""),
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir)
+            package = repo / "plugins" / "fork-ops" / "pyproject.toml"
+            package.parent.mkdir(parents=True)
+            shutil.copy(REPOSITORY_ROOT / "pyproject.toml", repo / "pyproject.toml")
+            package.write_text(package_text, encoding="utf-8")
+            validate_closed_workspace_project(repo)
+            for label, (old, new) in refused.items():
+                with self.subTest(package=label):
+                    self.assertEqual(package_text.count(old), 1, old)
+                    altered = package_text.replace(old, new)
+                    if "tool's table" in label:
+                        altered += poetry
+                    tomllib.loads(altered)
+                    package.write_text(altered, encoding="utf-8")
+                    with self.assertRaisesRegex(
+                        ValueError, "literal name, version, and dependency list"
+                    ):
+                        validate_closed_workspace_project(repo)
+
+    def test_source_lane_fails_its_export_unless_it_holds_only_hashed_requirements(self) -> None:
+        namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+        prepare = namespace["_prepare_source_candidate_container"]
+        hashed = "anyio==4.0.0 --hash=sha256:" + "1" * 64 + "\n"
+        exports = {
+            "hashed requirements": hashed,
+            "a wheel path": hashed
+            + "./dists/idna-3.0-py3-none-any.whl --hash=sha256:"
+            + "2" * 64
+            + "\n",
+            "a file URL": hashed
+            + "idna @ file:///tmp/idna-3.0-py3-none-any.whl --hash=sha256:"
+            + "2" * 64
+            + "\n",
+            "a source tree": hashed + "./tree\n",
+            "an editable source tree": hashed + "-e ./tree\n",
+            "an option line": hashed + "--no-binary anyio\n",
+            "an unhashed requirement": hashed + "idna==3.0\n",
+        }
+
+        for label, text in exports.items():
+            with self.subTest(export=label), tempfile.TemporaryDirectory() as temp_dir:
+                repo = Path(temp_dir) / "repository"
+                root = Path(temp_dir) / "private"
+                repo.mkdir()
+                root.mkdir()
+                ran: list[str] = []
+
+                def run_command(
+                    check_id: str,
+                    behavior_classes: list[str],
+                    required_ids: list[str],
+                    command: list[str],
+                    *,
+                    text: str = text,
+                    ran: list[str] = ran,
+                    **_: Any,
+                ) -> dict[str, Any]:
+                    ran.append(check_id)
+                    if "--output-file" in command:
+                        Path(command[command.index("--output-file") + 1]).write_text(
+                            text, encoding="utf-8"
+                        )
+                    check = namespace["_blocked_check"](
+                        check_id, behavior_classes, required_ids, ""
+                    )
+                    check.update(status="passed", exit_code=0, command=command)
+                    return check
+
+                with mock.patch.dict(prepare.__globals__, {"_run_command": run_command}):
+                    aggregate, boundary = prepare(
+                        repo,
+                        sys.executable,
+                        root,
+                        source_policy="registry-only",
+                    )
+
+                if label == "hashed requirements":
+                    self.assertEqual(
+                        ran,
+                        [
+                            "candidate_isolation_venv",
+                            "candidate_isolation_export",
+                            "candidate_isolation_sync",
+                        ],
+                    )
+                    self.assertNotIn("export", aggregate["stderr_tail"])
+                else:
+                    self.assertEqual(
+                        ran, ["candidate_isolation_venv", "candidate_isolation_export"]
+                    )
+                    self.assertEqual(aggregate["status"], "failed")
+                    self.assertEqual(aggregate["exit_code"], 1)
+                    self.assertIn("source_candidate_isolation export", aggregate["stderr_tail"])
+                    self.assertIn("were not installed", aggregate["stderr_tail"])
+                    self.assertIsNone(boundary)
+
     def test_fresh_resolution_refuses_a_resolved_lock_with_unsafe_text(self) -> None:
         namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
         fresh_resolution_check = namespace["_fresh_resolution_check"]
         digest = "1" * 64
+        author = self._closed_lock_text()
+        plain = author.replace(', editable = "plugins/fork-ops" }]', " }]")
+        self.assertNotEqual(plain, author)
         resolved_locks = {
-            "plain": f'version = 1\nwheels = [{{ hash = "sha256:{digest}" }}]\n',
-            "unsafe": f'version = 1\nwheels = [{{ hash = "sha256:{digest}\\n" }}]\n',
+            "plain": plain,
+            "unsafe": plain.replace(f'hash = "sha256:{digest}"', f'hash = "sha256:{digest}\\n"'),
+            "workspace sources on": author,
+            "another registry": plain.replace(
+                'source = { registry = "https://pypi.org/simple" }\nwheels',
+                'source = { registry = "https://example.invalid/simple" }\nwheels',
+            ),
+        }
+        expected_reasons = {
+            "unsafe": "SHA-256",
+            "workspace sources on": "location",
+            "another registry": "source",
         }
 
         for label, resolved_lock in resolved_locks.items():
@@ -918,9 +1556,10 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                     self.assertEqual(check["status"], "passed", check["stderr_tail"])
                     self.assertIn("output_lock_sha256", check["resolver"])
                 else:
+                    self.assertNotEqual(resolved_lock, plain)
                     self.assertEqual(check["status"], "failed")
                     self.assertIn("output validation failed", check["stderr_tail"])
-                    self.assertIn("SHA-256", check["stderr_tail"])
+                    self.assertIn(expected_reasons[label], check["stderr_tail"])
                     self.assertNotIn("output_lock_sha256", check["resolver"])
 
     def test_locked_exports_refuse_everything_but_hashed_requirements(self) -> None:
@@ -3599,19 +4238,26 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             repo = self._create_fixture_repository(fixture_root)
             sentinel = fixture_root / "uv-operation"
             fake_bin = self._create_fake_uv(fixture_root, operation_sentinel=sentinel)
-            (repo / "uv.lock").write_text(
-                "version = 1\n\n[[package]]\n"
-                'name = "anyio"\nversion = "4.0.0"\n'
-                'wheels = [{ url = "https://example.invalid/a.whl", hash = "sha256:'
-                + "1" * 64
-                + '\\n" }]\n',
-                encoding="utf-8",
-            )
-            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "lock"], check=True)
+            closed = self._closed_lock_text()
+            refused_locks = {
+                "SHA-256": closed.replace(
+                    'hash = "sha256:' + "1" * 64 + '"', 'hash = "sha256:' + "1" * 64 + '\\n"'
+                ),
+                "source": closed.replace(
+                    'source = { registry = "https://pypi.org/simple" }\nwheels',
+                    'source = { directory = "tree" }\nwheels',
+                ),
+            }
             env = os.environ.copy()
             env["PATH"] = os.pathsep.join((str(fake_bin), env["PATH"]))
-            for mode in ("locked-source", "fresh-source", "build", "installed"):
-                with self.subTest(mode=mode):
+            for (reason, lock_text), mode in itertools.product(
+                refused_locks.items(), ("locked-source", "fresh-source", "build", "installed")
+            ):
+                self.assertNotEqual(lock_text, closed)
+                if (repo / "uv.lock").read_text(encoding="utf-8") != lock_text:
+                    (repo / "uv.lock").write_text(lock_text, encoding="utf-8")
+                    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "lock"], check=True)
+                with self.subTest(mode=mode, reason=reason):
                     output_path = fixture_root / f"{mode}.json"
                     arguments = [
                         sys.executable,
@@ -3642,7 +4288,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                         [check["id"] for check in evidence["checks"]],
                         ["evidence_finalization"],
                     )
-                    self.assertIn("SHA-256", evidence["checks"][0]["stderr_tail"])
+                    self.assertIn(reason, evidence["checks"][0]["stderr_tail"])
                     self.assertFalse(sentinel.exists(), "uv ran on the refused lock")
 
     @unittest.skipIf(os.name == "nt", "This test requires POSIX symlink semantics.")
