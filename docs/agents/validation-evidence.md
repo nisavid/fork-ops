@@ -120,8 +120,10 @@ for an identical key; mutable repository controls are outside this evidence
 family and must be observed afresh.
 
 Producer metadata identifies the GitHub repository, workflow reference and
-revision, run, attempt, event, and candidate SHA in Actions. Local runs record
-the local producer identity and entrypoint path. Installed lanes verify the
+revision, run, attempt, and event in Actions. Its `candidate_sha` field holds
+the event's `GITHUB_SHA`: that is the candidate on push, scheduled, and manually
+dispatched runs, and the verifier's commit on pull-request runs. Local runs
+record the local producer identity and entrypoint path. Installed lanes verify the
 downloaded build evidence against the checked-out commit, exact source
 snapshot, lock, test contract, and wheel and source-distribution hashes before
 executing candidate code.
@@ -166,7 +168,8 @@ locations it may name are:
 
 - the PyPI registry `https://pypi.org/simple` as a package source;
 - files under `https://files.pythonhosted.org/packages/` as wheels and source
-  distributions;
+  distributions, at addresses whose path holds only ASCII letters, digits, and
+  `._/+-`, with no empty, `.`, or `..` segment;
 - the `fork-ops` member as the editable tree `plugins/fork-ops`;
 - the workspace root as the virtual project `.`.
 
@@ -213,7 +216,7 @@ The test suite checks the host side of hosted installed validation against the
 real uv executable, with deliberately misbehaving wheels: no host process runs
 an installed file, every host uv call names only the trusted interpreter, and
 host uv is given the install directory once, while it is empty. One more test
-runs the build lane's two host steps the same way, with a locked wheel that
+runs the build lane's two host steps the same way, with a hash-pinned wheel that
 replaces the new environment's configuration file: host uv does not start that
 environment's interpreter after it unpacks the wheel. The source lane's sync
 has the same form and is not run by these tests, and neither are the container

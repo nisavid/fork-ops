@@ -404,7 +404,7 @@ def test_host_uv_does_not_start_an_environment_it_has_filled(
 ) -> None:
     """Run the build lane's host steps with a wheel that takes over the new environment.
 
-    The locked wheel replaces the environment's configuration file, so the
+    The hash-pinned wheel replaces the environment's configuration file, so the
     environment's interpreter appends to the marker whenever anything starts it.
     The source lane's sync has the same form; this test does not run that lane.
     """
