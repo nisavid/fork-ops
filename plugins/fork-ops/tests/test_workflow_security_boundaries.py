@@ -1521,6 +1521,55 @@ def _assert_workflow_token_scope(
     assert not _step_exposes_github_token(installed)
 
 
+def _assert_workflows_have_no_cache_access(
+    workflows: dict[str, dict[str, object]],
+) -> None:
+    for workflow_name, workflow in workflows.items():
+        assert workflow.get("cache-mode") == "none", f"workflow {workflow_name} cache-mode"
+        jobs = workflow.get("jobs")
+        assert isinstance(jobs, dict)
+        for job_name, job in jobs.items():
+            assert isinstance(job, dict)
+            assert "cache-mode" not in job, f"job {workflow_name}.{job_name} cache-mode"
+
+
+def test_workflows_have_no_cache_access() -> None:
+    _assert_workflows_have_no_cache_access(_mutable_workflow_documents())
+
+
+@pytest.mark.parametrize("workflow_name", ["validation", "release"])
+@pytest.mark.parametrize("mode", [None, "read", "write", "write-only"])
+def test_workflow_cache_access_rejects_other_workflow_modes(
+    workflow_name: str,
+    mode: str | None,
+) -> None:
+    workflows = _mutable_workflow_documents()
+    if mode is None:
+        workflows[workflow_name].pop("cache-mode")
+    else:
+        workflows[workflow_name]["cache-mode"] = mode
+
+    with pytest.raises(AssertionError, match=f"workflow {workflow_name} cache-mode"):
+        _assert_workflows_have_no_cache_access(workflows)
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "job_name"),
+    [("validation", "source"), ("release", "installed")],
+)
+def test_workflow_cache_access_rejects_job_override(
+    workflow_name: str,
+    job_name: str,
+) -> None:
+    workflows = _mutable_workflow_documents()
+    jobs = workflows[workflow_name]["jobs"]
+    assert isinstance(jobs, dict)
+    jobs[job_name]["cache-mode"] = "write"
+
+    with pytest.raises(AssertionError, match=rf"job {workflow_name}\.{job_name} cache-mode"):
+        _assert_workflows_have_no_cache_access(workflows)
+
+
 def _workflow_sources() -> tuple[tuple[str, str], ...]:
     if not VALIDATION_WORKFLOW.is_file() or not RELEASE_WORKFLOW.is_file():
         pytest.skip("Static workflow boundary evidence requires repository workflow sources.")

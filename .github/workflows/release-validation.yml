@@ -44,6 +44,8 @@ permissions:
   actions: read
   contents: read
 
+cache-mode: none
+
 jobs:
   installed:
     name: Release candidate (${{ matrix.python }})

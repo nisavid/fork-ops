@@ -4655,7 +4655,7 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
         for python_version in ("3.11", "3.12", "3.13", "3.14"):
             self.assertIn(f'- "{python_version}"', workflows[1])
 
-    def test_actionlint_filter_is_limited_to_new_job_workflow_identity_fields(
+    def test_actionlint_filter_is_limited_to_known_unmodelled_syntax(
         self,
     ) -> None:
         actionlint = shutil.which("actionlint")
@@ -4676,10 +4676,22 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             r'^property "workflow_(?:ref|sha|repository|file_path)" '
             r"is not defined in object type"
         )
+        unsupported_cache_mode = re.compile(
+            r'^unexpected key "cache-mode" for "workflow" section'
+        )
+        self.assertEqual(
+            sorted(
+                Path(diagnostic["filepath"]).name
+                for diagnostic in diagnostics
+                if unsupported_cache_mode.search(diagnostic["message"])
+            ),
+            ["release-validation.yml", "validation.yml"],
+        )
         unexpected = [
             diagnostic
             for diagnostic in diagnostics
             if not unsupported_job_identity.search(diagnostic["message"])
+            and not unsupported_cache_mode.search(diagnostic["message"])
         ]
         self.assertEqual(unexpected, [])
 
@@ -4688,6 +4700,8 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 actionlint,
                 "-ignore",
                 unsupported_job_identity.pattern,
+                "-ignore",
+                unsupported_cache_mode.pattern,
                 *workflow_paths,
             ],
             check=False,
@@ -4695,6 +4709,19 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(filtered.returncode, 0, filtered.stdout + filtered.stderr)
+
+        job_level = subprocess.run(
+            [actionlint, "-ignore", unsupported_cache_mode.pattern, "-"],
+            input=(
+                "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n"
+                "    cache-mode: none\n    steps: [{run: 'true'}]\n"
+            ),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(job_level.returncode, 0)
+        self.assertIn('unexpected key "cache-mode"', job_level.stdout)
 
     def test_build_isolation_requirements_are_explicit_workspace_lock_inputs(self) -> None:
         for pyproject in (
