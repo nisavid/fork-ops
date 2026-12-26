@@ -291,10 +291,20 @@ key, token, and key path are never mounted or passed into a candidate
 container.
 
 Local actionlint 1.7.12 does not yet model those four documented job-context
-properties. Local advisory lint may ignore only diagnostics matching
+properties. Local advisory lint may ignore diagnostics matching
 `workflow_ref`, `workflow_sha`, `workflow_repository`, or
-`workflow_file_path` as missing job properties. The focused test rejects any
-other diagnostic before applying that filter. GitHub.com accepting the
+`workflow_file_path` as missing job properties, the `cache-mode` diagnostic
+described next, and nothing else. The focused test rejects any other diagnostic
+before applying those filters.
+
+Actionlint 1.7.12 also does not yet know the documented `cache-mode` key, so the
+same test ignores its `unexpected key "cache-mode" for "workflow" section`
+diagnostic, expected exactly once per workflow file. A job-level `cache-mode`
+still fails. With that diagnostic ignored, actionlint does not check the value;
+the workflow boundary tests require exactly `none`. Remove this exception when
+an actionlint release supports the key.
+
+GitHub.com accepting the
 workflow and starting its branch or pull-request run is the authoritative
 orchestration syntax checkpoint.
 
