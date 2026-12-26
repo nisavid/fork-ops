@@ -4,6 +4,10 @@ Host uv may fill the private install location once, while it is empty. After
 that, host uv may not be given it again, and no host process may run a file
 from it or name an interpreter inside it.
 
+One more test covers the build lane's host steps, which fill a new virtual
+environment in one sync: host uv must not start that environment's interpreter
+once it has unpacked a wheel there.
+
 These tests install deliberately misbehaving wheels, so they run only where the
 trusted producer provides a real uv executable inside a container without a
 network. Each misbehaving file does one thing: it appends a line to a marker
@@ -391,3 +395,92 @@ def test_host_uv_fills_the_install_location_in_one_call(
     # With `--strict`, uv would read the filled location back as an environment.
     assert "--strict" not in given_location[0]
     assert run.commands_on_filled_location == []
+
+
+def test_host_uv_does_not_start_an_environment_it_has_filled(
+    real_uv: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run the build lane's host steps with a wheel that takes over the new environment.
+
+    The locked wheel replaces the environment's configuration file, so the
+    environment's interpreter appends to the marker whenever anything starts it.
+    The source lane's sync has the same form; this test does not run that lane.
+    """
+    marker = tmp_path / "marker"
+    private = tmp_path / "private"
+    environment = private / "environment"
+    configuration = environment / "pyvenv.cfg"
+    repo = _write_candidate(
+        tmp_path,
+        _misbehaving_files(
+            "environment-configuration",
+            f"{DEPENDENCY.replace('-', '_')}-1.0.data",
+            marker,
+            environment,
+        ),
+        {},
+    )
+    wheel = next((tmp_path / "index" / DEPENDENCY).glob("*.whl"))
+    constraints = tmp_path / "build-requirements.txt"
+    constraints.write_text(
+        f"{DEPENDENCY}==1.0 --hash=sha256:{hashlib.sha256(wheel.read_bytes()).hexdigest()}\n",
+        encoding="utf-8",
+    )
+    interpreter = str(Path(sys.executable).resolve())
+    producer = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+    build_backend_checks = producer["_isolated_build_backend_checks"]
+    producer_globals: dict[str, Any] = build_backend_checks.__globals__
+    monkeypatch.setitem(producer_globals, "_TRUSTED_UV_EXECUTABLE", real_uv)
+    monkeypatch.setitem(
+        producer_globals, "_TRUSTED_UV_SHA256", producer_globals["_sha256"](real_uv)
+    )
+    # Container stages are outside this host-side test: without a pinned image the
+    # lane stops after its host steps.
+    monkeypatch.setitem(producer_globals, "PYTHON_CONTAINER_IMAGES", {})
+    run_command: Callable[..., dict[str, Any]] = producer_globals["_run_command"]
+    host_steps: list[tuple[list[str], bool, dict[str, Any]]] = []
+
+    def taken_over() -> bool:
+        return configuration.is_file() and "fork_ops_validation_home" in configuration.read_text()
+
+    def record_host_command(
+        check_id: str,
+        behavior_classes: list[str],
+        required_ids: list[str],
+        command: list[str],
+        **options: Any,
+    ) -> dict[str, Any]:
+        started_after_takeover = taken_over()
+        check = run_command(check_id, behavior_classes, required_ids, command, **options)
+        host_steps.append((list(command), started_after_takeover, check))
+        return check
+
+    monkeypatch.setitem(producer_globals, "_run_command", record_host_command)
+    with producer_globals["_minimal_subprocess_environment"](private) as subprocess_env:
+        subprocess_env["UV_DEFAULT_INDEX"] = (tmp_path / "index").as_uri()
+        subprocess_env["UV_OFFLINE"] = "1"
+        build_backend_checks(
+            repo,
+            interpreter,
+            tmp_path / "build-output",
+            private,
+            constraints,
+            subprocess_env,
+        )
+
+    environment_python = str(environment / "bin" / "python")
+    assert [command[:3] for command, _, _ in host_steps] == [
+        ["uv", "venv", "--python"],
+        ["uv", "pip", "sync"],
+    ]
+    assert [check["status"] for _, _, check in host_steps] == ["passed", "passed"], host_steps
+    assert host_steps[1][0][3:5] == ["--python", environment_python]
+    assert taken_over(), "the wheel did not replace the configuration file, so nothing was tested"
+    assert not marker.exists(), "host uv started the environment's interpreter after unpacking"
+    assert [command for command, after_takeover, _ in host_steps if after_takeover] == []
+    # The replaced configuration is live, so the marker would exist if host uv had
+    # started the environment's interpreter after unpacking the wheel.
+    subprocess.run([environment_python, "-c", "pass"], check=False, capture_output=True)
+    assert marker.exists(), "the control did not start the environment's interpreter"

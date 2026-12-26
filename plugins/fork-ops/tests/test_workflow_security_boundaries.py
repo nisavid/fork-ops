@@ -435,11 +435,6 @@ _APPROVED_ARTIFACT_TRANSFERS = {
 }
 _TRUSTED_VERIFIER_CHECKOUT_INPUTS = {
     (
-        "${{ github.repository }}",
-        "${{ github.event.pull_request.base.sha || github.sha }}",
-        "trusted-verifier",
-    ),
-    (
         "${{ job.workflow_repository }}",
         "${{ job.workflow_sha }}",
         "trusted-verifier",
@@ -623,10 +618,9 @@ def test_trusted_producer_checkouts_are_immutable_and_separate_from_candidate_da
         candidate_checkout = candidate_checkouts[0][1]
         if workflow_name == "validation":
             assert _step_with_value(trusted_checkout, "repository") == "${{ github.repository }}"
-            assert _step_with_value(trusted_checkout, "ref") in {
-                "${{ github.event.pull_request.base.sha || github.sha }}",
-                "${{ github.sha }}",
-            }
+            # For `pull_request_target`, GitHub documents `github.sha` as the last
+            # commit on the default branch, whatever the pull request recorded as its base.
+            assert _step_with_value(trusted_checkout, "ref") == "${{ github.sha }}"
             assert _step_with_value(candidate_checkout, "repository") in {
                 "${{ github.event.pull_request.head.repo.full_name || github.repository }}",
                 "${{ github.repository }}",

@@ -127,12 +127,14 @@ snapshot, lock, test contract, and wheel and source-distribution hashes before
 executing candidate code.
 
 Pull requests into `main` use `pull_request_target`, so GitHub loads the
-orchestration from the base branch. The trigger is limited to the `main` base:
-a pull request into any other branch does not start this workflow, and one
-retargeted to `main` starts it only at its next push or reopen. Each
-required job checks out the exact base SHA as
-`trusted-verifier` and the exact pull-request head in a separate `candidate`
-directory. Pinned setup and checkout actions run first; the host invokes only
+orchestration from the default branch. The trigger is limited to the `main`
+base: a pull request into any other branch does not start this workflow, and
+one retargeted to `main` starts it only at its next push or reopen. Each
+required job checks out `github.sha` as `trusted-verifier`: for this event
+GitHub documents it as the last commit on the default branch, not the base
+commit recorded on the pull request. The exact pull-request head is checked
+out in a separate `candidate` directory. Pinned setup and checkout actions run
+first; the host invokes only
 `trusted-verifier/scripts/produce_validation_evidence.py` and passes
 `--repo candidate`. No candidate-owned workflow, producer, build backend,
 Python module, test, or installed entrypoint runs on the host. Locked
@@ -174,8 +176,8 @@ spaces. Any other lock fails the run before uv is given the candidate. A
 freshly resolved lock gets the same check before host uv reads it, in the form
 uv writes with `--no-sources`: there the workspace root's requirement on the
 member records no location. A lock that holds a key the verifier does not
-know, such as one a newer uv adds, is refused until the verifier on the base
-branch accepts that key.
+know, such as one a newer uv adds, is refused until the verifier on the
+default branch accepts that key.
 
 The verifier also reads strictly the hash-locked requirements that the scope
 inventory and the source, build, and installed lanes export from the lock:
@@ -205,19 +207,21 @@ lanes still give host uv a fresh virtual environment for their locked,
 hash-required dependencies: host uv names that environment's interpreter only
 for the one sync that fills it, while it is still empty, and no host process
 names or runs it afterwards. That relies on uv consulting the interpreter only
-before it unpacks anything. Those two syncs keep `--strict`, so within the
-same call uv reads back the metadata of what it installed.
+before it unpacks anything.
 
 The test suite checks the host side of hosted installed validation against the
 real uv executable, with deliberately misbehaving wheels: no host process runs
 an installed file, every host uv call names only the trusted interpreter, and
-host uv is given the install directory once, while it is empty. Those tests do
-not cover the source and build lanes or the container stages. They run only
-where the trusted producer provides that executable: the hosted candidate test
-container, which has no network and receives the exact trusted uv read-only at
-a fixed path outside `PATH`. Elsewhere they skip, and they fail without
-installing anything if a network interface other than loopback is up or its
-state cannot be read.
+host uv is given the install directory once, while it is empty. One more test
+runs the build lane's two host steps the same way, with a locked wheel that
+replaces the new environment's configuration file: host uv does not start that
+environment's interpreter after it unpacks the wheel. The source lane's sync
+has the same form and is not run by these tests, and neither are the container
+stages. They run only where the trusted producer provides that executable: the
+hosted candidate test container, which has no network and receives the exact
+trusted uv read-only at a fixed path outside `PATH`. Elsewhere they skip, and
+they fail without installing anything if a network interface other than
+loopback is up or its state cannot be read.
 
 Every host-side repository query uses one absolute, hash-stable Git executable
 under a minimal environment. Repository and global configuration cannot enable
@@ -235,11 +239,12 @@ green hosted run from this new workflow.
 
 The same boundary applies to the trusted producer itself. A pull request that
 changes `produce_validation_evidence.py` is evaluated by the producer already
-on the base branch; executing the proposed producer would make candidate code
-the verifier. A repair to a broken base producer therefore uses local contract
-tests and independent review before merge, then treats the first exact-main run
-as its hosted activation checkpoint. Its pull-request run truthfully reports
-the base producer's behavior and is not represented as validation of the repair.
+on the default branch; executing the proposed producer would make candidate
+code the verifier. A repair to a broken producer on the default branch
+therefore uses local contract tests and independent review before merge, then
+treats the first exact-main run as its hosted activation checkpoint. Its pull-request run
+truthfully reports the default-branch producer's behavior and is not
+represented as validation of the repair.
 
 Release lanes add a provenance gate before wheel execution. Using an `actions: read`
 token, a preflight process from a verifier checkout pinned to the immutable

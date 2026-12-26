@@ -419,6 +419,11 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             source_evidence = json.loads(source_output.read_text(encoding="utf-8"))
             self.assertEqual(source_evidence["execution_boundary"], "container")
             self.assertEqual(source_evidence["checks"][0]["id"], "candidate_isolation")
+            source_sync = next(
+                command
+                for command in source_evidence["checks"][0]["commands"]
+                if command[1:3] == ["pip", "sync"]
+            )
             source_image = {
                 "3.11": "python:3.11@sha256:"
                 "d0199e2a90bf7a206a485b115323a75bc946f30b463d704c5435a454aca084dd",
@@ -500,6 +505,23 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             self.assertTrue(build_workspace_mount.endswith(",readonly"))
             self.assertIn("shutil.copytree", build_check["command"][-1])
             self.assertIn("/tmp/candidate", build_check["command"][-1])
+            build_sync = next(
+                command
+                for check in build_evidence["checks"]
+                if check["id"] == "build_isolation"
+                for command in check["commands"]
+                if command[1:3] == ["pip", "sync"]
+            )
+            # The source and build syncs share one form. It omits `--strict`, so host
+            # uv is not asked to read the filled environment back.
+            for sync, requirements in (
+                (source_sync, "source-requirements.txt"),
+                (build_sync, "build-requirements.txt"),
+            ):
+                self.assertEqual(sync[:4], ["uv", "pip", "sync", "--python"])
+                self.assertEqual(Path(sync[4]).parts[-3:], ("environment", "bin", "python"))
+                self.assertEqual(sync[5:-1], ["--require-hashes", "--only-binary", ":all:"])
+                self.assertEqual(Path(sync[-1]).name, requirements)
 
             installed_output = fixture_root / "installed.json"
             installed = subprocess.run(
@@ -1098,6 +1120,43 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                 (wheel_url, wheel_url.replace("/packages/", "/other/")),
             ),
             "wheel with a query": ("file", (wheel_url, wheel_url[:-1] + '?x=1"')),
+            "wheel with a parent segment": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/bb/../cc/")),
+            ),
+            "wheel that leaves the packages folder": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/../other/")),
+            ),
+            "wheel with a current-folder segment": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/./bb/")),
+            ),
+            "wheel with an empty segment": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/bb//")),
+            ),
+            "wheel with an empty first segment": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages//bb/")),
+            ),
+            "wheel that ends in a parent segment": (
+                "file",
+                (wheel_url, f'url = "{files}/bb/.."'),
+            ),
+            "wheel that ends in a slash": ("file", (wheel_url, wheel_url[:-1] + '/"')),
+            "wheel with an encoded parent segment": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/%2e%2e/other/")),
+            ),
+            "wheel with an encoded separator": (
+                "file",
+                (wheel_url, wheel_url.replace("/packages/bb/", "/packages/bb/..%2f")),
+            ),
+            "wheel with an encoded character": (
+                "file",
+                (wheel_url, wheel_url.replace("anyio-4.0.0", "anyio%2D4.0.0")),
+            ),
             "wheel file URL": (
                 "file",
                 (wheel_url, 'url = "file:///tmp/anyio-4.0.0-py3-none-any.whl"'),
@@ -1114,6 +1173,14 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             "sdist on another host": (
                 "file",
                 (sdist_url, 'url = "https://example.invalid/anyio-4.0.0.tar.gz"'),
+            ),
+            "sdist with a parent segment": (
+                "file",
+                (sdist_url, sdist_url.replace("/packages/aa/", "/packages/../aa/")),
+            ),
+            "sdist with an encoded character": (
+                "file",
+                (sdist_url, sdist_url.replace("/packages/aa/", "/packages/%61a/")),
             ),
             "sdist path": ("key", (sdist_url, 'path = "dists/anyio-4.0.0.tar.gz"')),
             "sdist without a url": ("file", (sdist_url + ", ", "")),
@@ -1296,6 +1363,21 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             "manifest with a third member": (
                 "member",
                 ('    "fork-ops-workspace",\n]', '    "fork-ops-workspace",\n    "other",\n]'),
+            ),
+            "manifest member that is a list": (
+                "member",
+                ('    "fork-ops-workspace",\n]', '    "fork-ops-workspace",\n    ["fork-ops"],\n]'),
+            ),
+            "manifest member that is a table": (
+                "member",
+                (
+                    '    "fork-ops-workspace",\n]',
+                    '    "fork-ops-workspace",\n    { name = "fork-ops" },\n]',
+                ),
+            ),
+            "manifest member that is a number": (
+                "member",
+                ('    "fork-ops-workspace",\n]', '    "fork-ops-workspace",\n    1,\n]'),
             ),
             "options table": (
                 "key",
@@ -4150,6 +4232,54 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
             self.assertTrue(swapped)
 
     @unittest.skipIf(os.name == "nt", "This test exercises POSIX dirfd semantics.")
+    def test_source_snapshot_leaves_out_tracked_virtual_environments(self) -> None:
+        # Host uv treats a `.venv` beside a project as that project's environment and
+        # starts its interpreter, even when the command names another one. Leaving
+        # every `.venv` path out of the snapshot is what keeps host uv off it.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fixture_root = Path(temp_dir)
+            repo = self._create_fixture_repository(fixture_root)
+            planted = [
+                ".venv/bin/python",
+                ".venv/pyvenv.cfg",
+                "plugins/fork-ops/.venv/bin/python",
+                "plugins/fork-ops/.venv/pyvenv.cfg",
+            ]
+            kept = ["plugins/fork-ops/venv/pyvenv.cfg", "venv/pyvenv.cfg"]
+            for relative in (*planted, *kept):
+                path = repo / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("home = /nonexistent\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "--force", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-qm", "environments"],
+                check=True,
+            )
+            tracked = subprocess.run(
+                ["git", "-C", str(repo), "ls-files"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.splitlines()
+            self.assertLessEqual({*planted, *kept}, set(tracked))
+            namespace = runpy.run_path(str(VALIDATION_ENTRYPOINT))
+            snapshotter = namespace["_verified_execution_snapshot"]
+            self.assertIn(".venv", namespace["SOURCE_SNAPSHOT_EXCLUDES"])
+
+            with snapshotter(repo, (repo / "uv.lock").read_bytes(), []) as (snapshot, _digest):
+                copied = sorted(
+                    path.relative_to(snapshot).as_posix() for path in snapshot.rglob("*")
+                )
+
+            self.assertIn("pyproject.toml", copied)
+            for relative in kept:
+                self.assertIn(relative, copied)
+            self.assertEqual(
+                [relative for relative in copied if ".venv" in Path(relative).parts],
+                [],
+            )
+
+    @unittest.skipIf(os.name == "nt", "This test exercises POSIX dirfd semantics.")
     def test_candidate_root_binding_spans_identity_snapshot_and_diff_reads(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             fixture_root = Path(temp_dir)
@@ -5198,14 +5328,20 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
                                 file=sys.stderr,
                             )
                             raise SystemExit(97)
-                    # The hosted sync omits `--strict`, so uv does not read the
-                    # filled location back as an environment.
+                    # Only the local installed sync keeps `--strict`. The hosted
+                    # installed sync and the source and build syncs omit it, so uv
+                    # does not read the filled location back as an environment.
+                    read_back = (
+                        ["--strict"]
+                        if Path(sys.argv[-1]).name == "runtime-requirements.txt"
+                        else []
+                    )
                     expected = [
                         "pip",
                         "sync",
                         "--python",
                         sys.argv[4],
-                        *(separate_location or ["--strict"]),
+                        *(separate_location or read_back),
                         "--require-hashes",
                         "--only-binary",
                         ":all:",

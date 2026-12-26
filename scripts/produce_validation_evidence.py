@@ -158,6 +158,9 @@ SOURCE_SNAPSHOT_EXCLUDES = {
     ".pyrefly_cache",
     ".pytest_cache",
     ".ruff_cache",
+    # Security control, not a cache name: host uv treats a `.venv` beside a project
+    # as that project's environment and starts its interpreter, even when the
+    # command names another one. Leaving it out keeps host uv off a candidate's.
     ".venv",
     "__pycache__",
     "build",
@@ -1302,7 +1305,6 @@ def _prepare_source_candidate_container(
                         "sync",
                         "--python",
                         str(environment_python),
-                        "--strict",
                         "--require-hashes",
                         "--only-binary",
                         ":all:",
@@ -2963,7 +2965,8 @@ _LOCK_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _LOCK_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 _LOCK_VERSION = re.compile(r"[0-9][0-9A-Za-z.!+]*")
 _LOCK_MARKER = re.compile(r"(?:[a-z_.<>=!~() ]|'[A-Za-z0-9_.*+-]*')+")
-_LOCK_FILE_URL = re.compile(r"https://files\.pythonhosted\.org/packages/[A-Za-z0-9._/%+-]+")
+_LOCK_FILE_URL_PREFIX = "https://files.pythonhosted.org/packages/"
+_LOCK_FILE_URL_PATH = re.compile(r"[A-Za-z0-9._/+-]+")
 _LOCK_REGISTRY_SOURCE = {"registry": "https://pypi.org/simple"}
 _LOCK_WORKSPACE_SOURCES = {
     "fork-ops": {"editable": "plugins/fork-ops"},
@@ -3065,8 +3068,17 @@ def _validate_lock_registry_files(package: dict[str, Any]) -> None:
     for file in files:
         _lock_table(file, _LOCK_FILE_KEYS, "file entry")
         url = file.get("url")
-        if not isinstance(url, str) or _LOCK_FILE_URL.fullmatch(url) is None:
+        if not isinstance(url, str) or not url.startswith(_LOCK_FILE_URL_PREFIX):
             raise ValueError("uv.lock names a file outside the PyPI file host")
+        # No percent-encoding and no `.`, `..`, or empty segment: the path stays
+        # under the packages folder however the address is read.
+        path = url.removeprefix(_LOCK_FILE_URL_PREFIX)
+        if _LOCK_FILE_URL_PATH.fullmatch(path) is None or not {"", ".", ".."}.isdisjoint(
+            path.split("/")
+        ):
+            raise ValueError(
+                "uv.lock names a file whose address holds an unsupported character or segment"
+            )
         if "hash" not in file:
             raise ValueError("uv.lock holds a registry file without a hash")
         if type(file.get("size", 0)) is not int or not isinstance(file.get("upload-time", ""), str):
@@ -3126,7 +3138,7 @@ def _validate_lock_locations(document: dict[str, Any], source_policy: SourcePoli
         _lock_marker(marker)
     manifest = _lock_table(document.get("manifest", {}), frozenset({"members"}), "manifest")
     for member in _lock_list(manifest.get("members", []), "manifest member list"):
-        if member not in _LOCK_WORKSPACE_SOURCES:
+        if not isinstance(member, str) or member not in _LOCK_WORKSPACE_SOURCES:
             raise ValueError("uv.lock manifest names a member outside this workspace")
     workspace_packages: set[str] = set()
     for package in _lock_list(document.get("package", []), "package list"):
@@ -3759,7 +3771,6 @@ def _isolated_build_backend_checks(
                     "sync",
                     "--python",
                     str(environment_python),
-                    "--strict",
                     "--require-hashes",
                     "--only-binary",
                     ":all:",
