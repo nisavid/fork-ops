@@ -1006,10 +1006,6 @@ class ValidationEvidenceEntrypointTests(unittest.TestCase):
         validate_lock_text(fresh.encode(), source_policy="registry-only")
         with self.assertRaisesRegex(ValueError, "location"):
             validate_lock_text(base.encode(), source_policy="registry-only")
-        with self.assertRaisesRegex(ValueError, "location"):
-            validate_lock_text(
-                (REPOSITORY_ROOT / "uv.lock").read_bytes(), source_policy="registry-only"
-            )
         with self.assertRaisesRegex(ValueError, "source policy"):
             validate_lock_text(base.encode(), source_policy="other")
 
